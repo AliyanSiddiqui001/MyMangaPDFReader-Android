@@ -2,7 +2,6 @@ package com.aliyan.mangapdfreader
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
@@ -26,14 +25,16 @@ data class WordBox(val rect: RectF, val text: String)
 
 class PdfPageEngine(private val context: Context) {
 
-    private var activeFile: File? = null
+    private var activeUri: Uri? = null
+    private var tempFallbackFile: File? = null
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
     private var pdDoc: PDDocument? = null
     private var pdfBoxFailed = false
 
     private val wordCache = mutableMapOf<Int, List<WordBox>>()
-    private val rawMasterCache = LinkedHashMap<Int, Bitmap>(3, 0.75f, true)
+    private var cachedMasterPage = -1
+    private var cachedMasterBmp: Bitmap? = null
 
     @Volatile
     var pageCount: Int = 0
@@ -41,24 +42,61 @@ class PdfPageEngine(private val context: Context) {
 
     init {
         PDFBoxResourceLoader.init(context.applicationContext)
+        cleanCacheDirectory()
+    }
+
+    private fun cleanCacheDirectory() {
+        try {
+            context.cacheDir?.listFiles()?.forEach { file ->
+                if (file.name.startsWith("active_book") ||
+                    file.name.startsWith("PDFBox") ||
+                    file.name.endsWith(".pdf") ||
+                    file.name.endsWith(".tmp")
+                ) {
+                    file.deleteRecursively()
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun openDocument(uri: Uri): Boolean {
         synchronized(this) {
             closeInternal()
             return try {
-                val tempFile = File(context.cacheDir, "active_book.pdf")
-                val inputStream = context.contentResolver.openInputStream(uri) ?: return false
-                inputStream.use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        input.copyTo(output)
+                // 1. Zero-copy direct ParcelFileDescriptor (0 MB disk cache, instant open for multi-GB PDFs)
+                var descriptor = try {
+                    context.contentResolver.openFileDescriptor(uri, "r")
+                } catch (_: Throwable) {
+                    null
+                }
+
+                var pdfRenderer: PdfRenderer? = null
+                if (descriptor != null) {
+                    try {
+                        pdfRenderer = PdfRenderer(descriptor)
+                    } catch (_: Throwable) {
+                        try { descriptor.close() } catch (_: Throwable) {}
+                        descriptor = null
                     }
                 }
-                if (!tempFile.exists() || tempFile.length() == 0L) return false
 
-                val descriptor = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                val pdfRenderer = PdfRenderer(descriptor)
-                activeFile = tempFile
+                // 2. Fallback only if content provider stream is non-seekable
+                if (pdfRenderer == null) {
+                    val tempFile = File(context.cacheDir, "active_book.pdf")
+                    val inputStream = context.contentResolver.openInputStream(uri) ?: return false
+                    inputStream.use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    if (!tempFile.exists() || tempFile.length() == 0L) return false
+                    descriptor = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    pdfRenderer = PdfRenderer(descriptor)
+                    tempFallbackFile = tempFile
+                }
+
+                activeUri = uri
                 pfd = descriptor
                 renderer = pdfRenderer
                 pageCount = pdfRenderer.pageCount
@@ -74,9 +112,17 @@ class PdfPageEngine(private val context: Context) {
     private fun ensurePdDocument(): PDDocument? {
         if (pdDoc != null) return pdDoc
         if (pdfBoxFailed) return null
-        val file = activeFile ?: return null
         return try {
-            pdDoc = PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())
+            // Keep PDFBox scratch memory strictly bounded (max 16 MB) so cache never balloons to GBs
+            val memSetting = MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)
+            val fallback = tempFallbackFile
+            pdDoc = if (fallback != null && fallback.exists()) {
+                PDDocument.load(fallback, memSetting)
+            } else {
+                val uri = activeUri ?: return null
+                val stream = context.contentResolver.openInputStream(uri) ?: return null
+                stream.use { PDDocument.load(it, memSetting) }
+            }
             pdDoc
         } catch (t: Throwable) {
             t.printStackTrace()
@@ -98,7 +144,6 @@ class PdfPageEngine(private val context: Context) {
             }
         }
     }
-
     private fun extractUntouchedSingleImage(pageIndex: Int): Bitmap? {
         val doc = ensurePdDocument() ?: return null
         return try {
@@ -115,16 +160,9 @@ class PdfPageEngine(private val context: Context) {
             val imageObj = resources.getXObject(imageNames[0]) as? PDImageXObject ?: return null
             if (imageObj.width < 100 || imageObj.height < 100) return null
 
-            val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inScaled = false
-            }
-
-            val decoded = imageObj.createInputStream().use { stream ->
-                BitmapFactory.decodeStream(stream, null, opts)
-            } ?: imageObj.image
-
-            if (decoded != null && decoded.config != Bitmap.Config.ARGB_8888) {
+            // Properly applies PDF filters, color spaces, and masks (prevents disrupted/corrupted stripes)
+            val decoded = imageObj.image ?: return null
+            if (decoded.config != Bitmap.Config.ARGB_8888) {
                 val argb = decoded.copy(Bitmap.Config.ARGB_8888, false)
                 decoded.recycle()
                 argb
@@ -135,10 +173,15 @@ class PdfPageEngine(private val context: Context) {
             null
         }
     }
+
     private fun getOrBuildMasterBitmap(pageIndex: Int, requestedWidth: Int): Bitmap? {
-        val cached = rawMasterCache[pageIndex]
-        if (cached != null && !cached.isRecycled && cached.width >= requestedWidth.coerceAtMost(2400)) {
-            return cached
+        val existing = cachedMasterBmp
+        if (cachedMasterPage == pageIndex &&
+            existing != null &&
+            !existing.isRecycled &&
+            existing.width >= requestedWidth.coerceAtMost(3600)
+        ) {
+            return existing
         }
 
         var master = extractUntouchedSingleImage(pageIndex)
@@ -147,8 +190,8 @@ class PdfPageEngine(private val context: Context) {
             val r = renderer ?: return null
             r.openPage(pageIndex).use { page ->
                 val aspect = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
-                val masterW = maxOf(requestedWidth, 1800).coerceIn(300, 2600)
-                val masterH = (masterW * aspect).toInt().coerceAtLeast(300)
+                val masterW = maxOf(requestedWidth, 2200).coerceIn(400, 3600)
+                val masterH = (masterW * aspect).toInt().coerceAtLeast(400)
                 val bmp = Bitmap.createBitmap(masterW, masterH, Bitmap.Config.ARGB_8888)
                 bmp.eraseColor(Color.WHITE)
                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
@@ -157,18 +200,11 @@ class PdfPageEngine(private val context: Context) {
         }
 
         val validMaster = master ?: return null
-        if (cached != null && cached !== validMaster && !cached.isRecycled) {
-            rawMasterCache.remove(pageIndex)
-            cached.recycle()
+        if (existing != null && existing !== validMaster && !existing.isRecycled) {
+            existing.recycle()
         }
-        while (rawMasterCache.size >= 2) {
-            val eldestKey = rawMasterCache.keys.firstOrNull() ?: break
-            val evicted = rawMasterCache.remove(eldestKey)
-            if (evicted != null && !evicted.isRecycled) {
-                evicted.recycle()
-            }
-        }
-        rawMasterCache[pageIndex] = validMaster
+        cachedMasterPage = pageIndex
+        cachedMasterBmp = validMaster
         return validMaster
     }
 
@@ -184,10 +220,10 @@ class PdfPageEngine(private val context: Context) {
                 val master = getOrBuildMasterBitmap(pageIndex, targetPhysWidth) ?: return null
                 val aspect = master.height.toFloat() / master.width.toFloat().coerceAtLeast(1f)
 
-                var w = targetPhysWidth.coerceIn(64, 2400)
+                var w = targetPhysWidth.coerceIn(64, 3600)
                 var h = (w * aspect).toInt().coerceAtLeast(64)
-                if (h > 3800) {
-                    h = 3800
+                if (h > 4800) {
+                    h = 4800
                     w = (h / aspect).toInt().coerceAtLeast(64)
                 }
 
@@ -293,9 +329,12 @@ class PdfPageEngine(private val context: Context) {
 
     private fun closeInternal() {
         wordCache.clear()
-        val masters = rawMasterCache.values.toList()
-        rawMasterCache.clear()
-        masters.forEach { if (!it.isRecycled) it.recycle() }
+        val master = cachedMasterBmp
+        cachedMasterBmp = null
+        cachedMasterPage = -1
+        if (master != null && !master.isRecycled) {
+            master.recycle()
+        }
 
         try { pdDoc?.close() } catch (_: Throwable) {}
         try { renderer?.close() } catch (_: Throwable) {}
@@ -303,8 +342,10 @@ class PdfPageEngine(private val context: Context) {
         pdDoc = null
         renderer = null
         pfd = null
-        activeFile = null
+        activeUri = null
+        tempFallbackFile = null
         pdfBoxFailed = false
         pageCount = 0
+        cleanCacheDirectory()
     }
 }
