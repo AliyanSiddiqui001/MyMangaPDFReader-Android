@@ -1,0 +1,247 @@
+package com.aliyan.mangapdfreader
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var engine: PdfPageEngine
+    private lateinit var canvasView: ReaderCanvasView
+    private lateinit var aiSheet: IncognitoAiSheet
+    private lateinit var snipOverlay: SnipOverlayView
+
+    private lateinit var topToolbar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var proseThemeRow: LinearLayout
+    private lateinit var wordActionPill: LinearLayout
+    private lateinit var btnEdgeLeft: ImageButton
+    private lateinit var btnEdgeRight: ImageButton
+
+    private lateinit var btnModeMangaRtl: Button
+    private lateinit var btnModeComicLtr: Button
+    private lateinit var btnModeProse: Button
+    private lateinit var btnThemeOriginal: Button
+    private lateinit var btnThemeSepia: Button
+    private lateinit var btnThemeBlack: Button
+
+    private lateinit var etPageNumber: EditText
+    private lateinit var tvTotalPages: TextView
+
+    private var hudVisible = true
+    private var currentSelectedWord: String? = null
+    private val hudHandler = Handler(Looper.getMainLooper())
+    private val autoHideHudRunnable = Runnable { setHudVisibility(false) }
+
+    private val openPdfLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
+            if (engine.openDocument(uri)) {
+                canvasView.onDocumentLoaded()
+                scheduleHudAutoHide()
+            } else {
+                Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableImmersiveFullscreen()
+        setContentView(R.layout.activity_main)
+
+        engine = PdfPageEngine(this)
+        aiSheet = IncognitoAiSheet(this)
+
+        canvasView = findViewById(R.id.readerCanvas)
+        snipOverlay = findViewById(R.id.snipOverlay)
+        topToolbar = findViewById(R.id.topToolbar)
+        bottomBar = findViewById(R.id.bottomBar)
+        proseThemeRow = findViewById(R.id.proseThemeRow)
+        wordActionPill = findViewById(R.id.wordActionPill)
+        btnEdgeLeft = findViewById(R.id.btnEdgeLeft)
+        btnEdgeRight = findViewById(R.id.btnEdgeRight)
+
+        btnModeMangaRtl = findViewById(R.id.btnModeMangaRtl)
+        btnModeComicLtr = findViewById(R.id.btnModeComicLtr)
+        btnModeProse = findViewById(R.id.btnModeProse)
+        btnThemeOriginal = findViewById(R.id.btnThemeOriginal)
+        btnThemeSepia = findViewById(R.id.btnThemeSepia)
+        btnThemeBlack = findViewById(R.id.btnThemeBlack)
+
+        etPageNumber = findViewById(R.id.etPageNumber)
+        tvTotalPages = findViewById(R.id.tvTotalPages)
+
+        canvasView.engine = engine
+        setupListeners()
+        scheduleHudAutoHide()
+    }
+    private fun setupListeners() {
+        findViewById<Button>(R.id.btnOpenPdf).setOnClickListener {
+            openPdfLauncher.launch(arrayOf("application/pdf"))
+        }
+
+        btnModeMangaRtl.setOnClickListener { switchReadingMode("manga_rtl") }
+        btnModeComicLtr.setOnClickListener { switchReadingMode("comic_ltr") }
+        btnModeProse.setOnClickListener { switchReadingMode("prose") }
+
+        btnThemeOriginal.setOnClickListener { switchTheme("original") }
+        btnThemeSepia.setOnClickListener { switchTheme("sepia") }
+        btnThemeBlack.setOnClickListener { switchTheme("black") }
+
+        btnEdgeLeft.setOnClickListener {
+            if (canvasView.mode == "manga_rtl") canvasView.nextPage() else canvasView.prevPage()
+            scheduleHudAutoHide()
+        }
+
+        btnEdgeRight.setOnClickListener {
+            if (canvasView.mode == "manga_rtl") canvasView.prevPage() else canvasView.nextPage()
+            scheduleHudAutoHide()
+        }
+
+        findViewById<Button>(R.id.btnAiSnip).setOnClickListener {
+            startScreenSnip()
+        }
+
+        etPageNumber.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                val num = etPageNumber.text.toString().trim().toIntOrNull()
+                if (num != null && num >= 1) {
+                    canvasView.goToPage(num - 1)
+                }
+                hideKeyboard()
+                scheduleHudAutoHide()
+                true
+            } else false
+        }
+
+        findViewById<Button>(R.id.btnCopyWord).setOnClickListener {
+            currentSelectedWord?.let { word ->
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("PDF Text", word))
+                Toast.makeText(this, "Copied: $word", Toast.LENGTH_SHORT).show()
+                canvasView.clearSelection()
+            }
+        }
+
+        findViewById<Button>(R.id.btnDefineWord).setOnClickListener {
+            currentSelectedWord?.let { word ->
+                aiSheet.searchText(word)
+                canvasView.clearSelection()
+            }
+        }
+
+        canvasView.onPageChanged = { current, total ->
+            if (!etPageNumber.hasFocus()) {
+                etPageNumber.setText(current.toString())
+            }
+            tvTotalPages.text = "/ $total"
+        }
+
+        canvasView.onWordSelected = { word ->
+            currentSelectedWord = word
+            wordActionPill.visibility = if (word != null) View.VISIBLE else View.GONE
+        }
+
+        canvasView.onCenterTapped = {
+            setHudVisibility(!hudVisible)
+        }
+
+        snipOverlay.onSnipConfirmed = { croppedBmp ->
+            aiSheet.searchImage(croppedBmp, "Define this image")
+        }
+    }
+
+    private fun startScreenSnip() {
+        setHudVisibility(false)
+        hudHandler.postDelayed({
+            val bmp = Bitmap.createBitmap(canvasView.width, canvasView.height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            canvasView.draw(c)
+            snipOverlay.startSnip(bmp)
+        }, 80)
+    }
+
+    private fun switchReadingMode(newMode: String) {
+        val active = ColorStateList.valueOf(Color.parseColor("#0078D4"))
+        val inactive = ColorStateList.valueOf(Color.parseColor("#333337"))
+
+        btnModeMangaRtl.backgroundTintList = if (newMode == "manga_rtl") active else inactive
+        btnModeComicLtr.backgroundTintList = if (newMode == "comic_ltr") active else inactive
+        btnModeProse.backgroundTintList = if (newMode == "prose") active else inactive
+
+        proseThemeRow.visibility = if (newMode == "prose") View.VISIBLE else View.GONE
+        canvasView.setReadingMode(newMode)
+        scheduleHudAutoHide()
+    }
+
+    private fun switchTheme(theme: String) {
+        val active = ColorStateList.valueOf(Color.parseColor("#0078D4"))
+        val inactive = ColorStateList.valueOf(Color.parseColor("#333337"))
+
+        btnThemeOriginal.backgroundTintList = if (theme == "original") active else inactive
+        btnThemeSepia.backgroundTintList = if (theme == "sepia") active else inactive
+        btnThemeBlack.backgroundTintList = if (theme == "black") active else inactive
+
+        canvasView.setTheme(theme)
+        scheduleHudAutoHide()
+    }
+
+    private fun setHudVisibility(visible: Boolean) {
+        hudVisible = visible
+        val vis = if (visible) View.VISIBLE else View.GONE
+        topToolbar.visibility = vis
+        bottomBar.visibility = vis
+        btnEdgeLeft.visibility = vis
+        btnEdgeRight.visibility = vis
+        if (visible) scheduleHudAutoHide() else hudHandler.removeCallbacks(autoHideHudRunnable)
+    }
+
+    private fun scheduleHudAutoHide() {
+        hudHandler.removeCallbacks(autoHideHudRunnable)
+        hudHandler.postDelayed(autoHideHudRunnable, 3200)
+    }
+
+    private fun enableImmersiveFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun hideKeyboard() {
+        etPageNumber.clearFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(etPageNumber.windowToken, 0)
+    }
+
+    override fun onDestroy() {
+        aiSheet.closeAndWipe()
+        engine.close()
+        super.onDestroy()
+    }
+}
