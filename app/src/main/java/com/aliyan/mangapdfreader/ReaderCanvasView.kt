@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.GestureDetector
@@ -13,6 +14,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.hypot
 
 class ReaderCanvasView @JvmOverloads constructor(
     context: Context,
@@ -43,8 +45,14 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var panY = 0f
     private var isZoomed250 = false
 
-    private var selectedWordRect: RectF? = null
+    // Xodo-style multi-word selection state
+    private var selPageIndex: Int = -1
+    private var selPageWords: List<WordBox> = emptyList()
+    private var selStartWordIdx: Int = -1
+    private var selEndWordIdx: Int = -1
+    private val selectedWordRects = mutableListOf<RectF>()
     private var selectedWordText: String? = null
+    private var draggingHandle: Int = 0 // 0=none, 1=start handle, 2=end handle
 
     private val crispPassRunnable = Runnable {
         crispZoomScale = scaleFactor
@@ -53,15 +61,22 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
-    private val selFillPaint = Paint().apply { color = Color.argb(90, 0, 120, 215) }
-    private val selStrokePaint = Paint().apply {
-        color = Color.argb(200, 0, 120, 215)
+    private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(85, 0, 120, 215)
+    }
+    private val selHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0078D4")
+        style = Paint.Style.FILL
+    }
+    private val selHandleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = 3f
+        strokeWidth = 2.5f
     }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
+            if (draggingHandle != 0) return false
             val prevScale = scaleFactor
             scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(1f, 4f)
             val ratio = scaleFactor / prevScale
@@ -87,6 +102,10 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (selectedWordText != null) {
+                clearSelection()
+                return true
+            }
             if (!isZoomed250 && scaleFactor < 1.5f) {
                 val target = 2.5f
                 val ratio = target / scaleFactor
@@ -104,6 +123,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distX: Float, distY: Float): Boolean {
+            if (draggingHandle != 0) return true
             if (mode != "prose" && scaleFactor <= 1.05f) {
                 return true
             }
@@ -116,15 +136,14 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velX: Float, velY: Float): Boolean {
+            if (draggingHandle != 0) return false
             if (mode != "prose" && scaleFactor <= 1.05f && e1 != null) {
                 val dx = e2.x - e1.x
                 val dy = e2.y - e1.y
                 if (abs(dx) > 90f && abs(dx) > abs(dy) * 1.3f && abs(velX) > 400f) {
                     if (dx > 0) {
-                        // Swiped right
                         if (mode == "manga_rtl") nextPage() else prevPage()
                     } else {
-                        // Swiped left
                         if (mode == "manga_rtl") prevPage() else nextPage()
                     }
                     return true
@@ -145,6 +164,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     fun onDocumentLoaded() {
         clearCache()
+        clearSelection()
         currentPage = 0
         resetZoomAndPan()
         updateCanvasBackground()
@@ -208,6 +228,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearCache()
+        clearSelection()
         resetZoomAndPan()
         rebuildLayout()
         if (mode == "prose" && currentPage in proseSlots.indices) {
@@ -279,11 +300,42 @@ class ReaderCanvasView @JvmOverloads constructor(
             }
         }
 
-        selectedWordRect?.let {
-            canvas.drawRect(it, selFillPaint)
-            canvas.drawRect(it, selStrokePaint)
+        for (r in selectedWordRects) {
+            canvas.drawRoundRect(r, 4f, 4f, selFillPaint)
         }
         canvas.restore()
+
+        drawSelectionHandles(canvas)
+    }
+
+    private fun drawSelectionHandles(canvas: Canvas) {
+        if (selectedWordRects.isEmpty()) return
+        val first = selectedWordRects.first()
+        val last = selectedWordRects.last()
+
+        val startScreenX = first.left * scaleFactor + panX
+        val startScreenY = first.bottom * scaleFactor + panY
+        val endScreenX = last.right * scaleFactor + panX
+        val endScreenY = last.bottom * scaleFactor + panY
+
+        drawTeardropHandle(canvas, startScreenX, startScreenY, isStart = true)
+        drawTeardropHandle(canvas, endScreenX, endScreenY, isStart = false)
+    }
+
+    private fun drawTeardropHandle(canvas: Canvas, tipX: Float, tipY: Float, isStart: Boolean) {
+        val r = 18f
+        val cx = if (isStart) tipX - r * 0.7f else tipX + r * 0.7f
+        val cy = tipY + r * 1.15f
+
+        val path = Path().apply {
+            moveTo(tipX, tipY)
+            lineTo(cx + r * 0.85f, cy - r * 0.35f)
+            lineTo(cx - r * 0.85f, cy - r * 0.35f)
+            close()
+        }
+        canvas.drawPath(path, selHandlePaint)
+        canvas.drawCircle(cx, cy, r, selHandlePaint)
+        canvas.drawCircle(cx, cy, r, selHandleStrokePaint)
     }
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
@@ -351,6 +403,29 @@ class ReaderCanvasView @JvmOverloads constructor(
             }
         }
     }
+    private fun findNearestWordIndex(words: List<WordBox>, normX: Float, normY: Float, maxRadius: Float): Int {
+        var bestIdx = -1
+        var bestDist = maxRadius
+        for (i in words.indices) {
+            val r = words[i].rect
+            val dx = when {
+                normX < r.left -> r.left - normX
+                normX > r.right -> normX - r.right
+                else -> 0f
+            }
+            val dy = when {
+                normY < r.top -> r.top - normY
+                normY > r.bottom -> normY - r.bottom
+                else -> 0f
+            }
+            val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (d <= bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
 
     private fun handleLongPressWord(touchX: Float, touchY: Float) {
         val eng = engine ?: return
@@ -368,34 +443,53 @@ class ReaderCanvasView @JvmOverloads constructor(
 
         executor.execute {
             val words = eng.getNormalizedWords(targetPage)
-            var matchedRect: RectF? = null
-            var matchedText: String? = null
-            val pad = 0.015f
-
-            for (wb in words) {
-                if (normX in (wb.rect.left - pad)..(wb.rect.right + pad) &&
-                    normY in (wb.rect.top - pad)..(wb.rect.bottom + pad)
-                ) {
-                    matchedRect = RectF(
-                        pageRect.left + wb.rect.left * pageRect.width(),
-                        pageRect.top + wb.rect.top * pageRect.height(),
-                        pageRect.left + wb.rect.right * pageRect.width(),
-                        pageRect.top + wb.rect.bottom * pageRect.height()
-                    )
-                    matchedText = wb.text
-                    break
-                }
-            }
-
+            val hitIdx = findNearestWordIndex(words, normX, normY, maxRadius = 0.045f)
             post {
-                if (matchedRect != null && matchedText != null) {
-                    selectedWordRect = matchedRect
-                    selectedWordText = matchedText
-                    onWordSelected?.invoke(matchedText)
-                    invalidate()
+                if (hitIdx >= 0) {
+                    selPageIndex = targetPage
+                    selPageWords = words
+                    selStartWordIdx = hitIdx
+                    selEndWordIdx = hitIdx
+                    updateSelectionFromRange()
                 }
             }
         }
+    }
+
+    private fun updateSelectionFromRange() {
+        selectedWordRects.clear()
+        if (selPageIndex < 0 || selPageWords.isEmpty() ||
+            selStartWordIdx !in selPageWords.indices || selEndWordIdx !in selPageWords.indices
+        ) {
+            selectedWordText = null
+            onWordSelected?.invoke(null)
+            invalidate()
+            return
+        }
+
+        val pageRect = if (mode != "prose") singlePageRect else {
+            proseSlots.getOrNull(selPageIndex) ?: return
+        }
+        val from = minOf(selStartWordIdx, selEndWordIdx)
+        val to = maxOf(selStartWordIdx, selEndWordIdx)
+
+        val sb = StringBuilder()
+        for (i in from..to) {
+            val wb = selPageWords[i]
+            selectedWordRects.add(
+                RectF(
+                    pageRect.left + wb.rect.left * pageRect.width() - 2f,
+                    pageRect.top + wb.rect.top * pageRect.height() - 2f,
+                    pageRect.left + wb.rect.right * pageRect.width() + 2f,
+                    pageRect.top + wb.rect.bottom * pageRect.height() + 2f
+                )
+            )
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(wb.text)
+        }
+        selectedWordText = sb.toString()
+        onWordSelected?.invoke(selectedWordText)
+        invalidate()
     }
 
     private fun updateCurrentProsePageFromScroll() {
@@ -430,7 +524,12 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     fun clearSelection() {
-        selectedWordRect = null
+        selPageIndex = -1
+        selPageWords = emptyList()
+        selStartWordIdx = -1
+        selEndWordIdx = -1
+        draggingHandle = 0
+        selectedWordRects.clear()
         selectedWordText = null
         onWordSelected?.invoke(null)
         invalidate()
@@ -451,6 +550,55 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (selectedWordRects.isNotEmpty()) {
+            val first = selectedWordRects.first()
+            val last = selectedWordRects.last()
+            val startCenterX = first.left * scaleFactor + panX - 12f
+            val startCenterY = first.bottom * scaleFactor + panY + 20f
+            val endCenterX = last.right * scaleFactor + panX + 12f
+            val endCenterY = last.bottom * scaleFactor + panY + 20f
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val hitRadius = 64f
+                    draggingHandle = when {
+                        hypot((event.x - startCenterX).toDouble(), (event.y - startCenterY).toDouble()) <= hitRadius -> 1
+                        hypot((event.x - endCenterX).toDouble(), (event.y - endCenterY).toDouble()) <= hitRadius -> 2
+                        else -> 0
+                    }
+                    if (draggingHandle != 0) return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (draggingHandle != 0) {
+                        val pageRect = if (mode != "prose") singlePageRect else proseSlots.getOrNull(selPageIndex)
+                        if (pageRect != null && pageRect.width() > 0f && pageRect.height() > 0f) {
+                            val sceneX = (event.x - panX) / scaleFactor
+                            val sceneY = ((event.y - 34f) - panY) / scaleFactor
+                            val normX = ((sceneX - pageRect.left) / pageRect.width()).coerceIn(0f, 1f)
+                            val normY = ((sceneY - pageRect.top) / pageRect.height()).coerceIn(0f, 1f)
+                            val nearest = findNearestWordIndex(selPageWords, normX, normY, maxRadius = 0.25f)
+                            if (nearest >= 0) {
+                                if (draggingHandle == 1 && nearest != selStartWordIdx) {
+                                    selStartWordIdx = nearest
+                                    updateSelectionFromRange()
+                                } else if (draggingHandle == 2 && nearest != selEndWordIdx) {
+                                    selEndWordIdx = nearest
+                                    updateSelectionFromRange()
+                                }
+                            }
+                        }
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (draggingHandle != 0) {
+                        draggingHandle = 0
+                        return true
+                    }
+                }
+            }
+        }
+
         scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
         return true
