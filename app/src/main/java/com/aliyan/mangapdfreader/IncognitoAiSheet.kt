@@ -2,9 +2,8 @@ package com.aliyan.mangapdfreader
 
 import android.annotation.SuppressLint
 import android.app.Dialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -23,14 +22,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 class IncognitoAiSheet(private val context: Context) {
 
     private var dialog: Dialog? = null
     private var webView: WebView? = null
 
-    private val desktopChromeUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    private val mobileChromeUa =
+        "Mozilla/5.0 (Linux; Android 14; moto g84 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
 
     fun searchText(selectedText: String) {
         val clean = selectedText.trim().replace(Regex("\\s+"), " ")
@@ -38,7 +38,7 @@ class IncognitoAiSheet(private val context: Context) {
 
         val url = Uri.Builder()
             .scheme("https")
-            .authority("www.google.com")
+            .authority("https://google.com")
             .path("/search")
             .appendQueryParameter("q", "Define \"$clean\"")
             .appendQueryParameter("udm", "50")
@@ -55,17 +55,23 @@ class IncognitoAiSheet(private val context: Context) {
 
         val url = Uri.Builder()
             .scheme("https")
-            .authority("www.google.com")
+            .authority("https://google.com")
             .path("/search")
             .appendQueryParameter("udm", "50")
             .build()
             .toString()
 
+        val injectedOnce = AtomicBoolean(false)
+
         openIncognitoDialog(url) { wv ->
+            if (!injectedOnce.compareAndSet(false, true)) return@openIncognitoDialog
+
             val b64Json = JSONObject.quote(b64)
             val promptJson = JSONObject.quote(prompt)
             val js = """
                 (function() {
+                    if (window.__aiSnipInjected) return;
+                    window.__aiSnipInjected = true;
                     const b64 = $b64Json;
                     const promptText = $promptJson;
                     const bin = atob(b64);
@@ -107,9 +113,18 @@ class IncognitoAiSheet(private val context: Context) {
             wv.evaluateJavascript(js, null)
         }
     }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun openIncognitoDialog(url: String, onPageReady: ((WebView) -> Unit)?) {
         closeAndWipe()
+
+        val isLandscape =
+            context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val metrics = context.resources.displayMetrics
+
+        val dialogWidthRatio = if (isLandscape) 0.78 else 0.94
+        val webViewHeightRatio = if (isLandscape) 0.74 else 0.68
+        val adaptiveTextZoom = if (isLandscape) 85 else 115
 
         val d = Dialog(context)
         d.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -123,14 +138,14 @@ class IncognitoAiSheet(private val context: Context) {
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#252526"))
-            setPadding(28, 16, 16, 16)
+            setPadding(28, if (isLandscape) 10 else 16, 16, if (isLandscape) 10 else 16)
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val title = TextView(context).apply {
             text = "Google AI Search (Incognito)"
             setTextColor(Color.parseColor("#EEEEEE"))
-            textSize = 14f
+            textSize = if (isLandscape) 13f else 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -148,14 +163,15 @@ class IncognitoAiSheet(private val context: Context) {
             setBackgroundColor(Color.parseColor("#1E1E1E"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (context.resources.displayMetrics.heightPixels * 0.68).toInt()
+                (metrics.heightPixels * webViewHeightRatio).toInt()
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            settings.userAgentString = desktopChromeUa
-            settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
+            settings.userAgentString = mobileChromeUa
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
+            settings.textZoom = adaptiveTextZoom
 
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, finishedUrl: String) {
@@ -173,7 +189,7 @@ class IncognitoAiSheet(private val context: Context) {
         d.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(
-                (context.resources.displayMetrics.widthPixels * 0.94).toInt(),
+                (metrics.widthPixels * dialogWidthRatio).toInt(),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setGravity(Gravity.CENTER)
