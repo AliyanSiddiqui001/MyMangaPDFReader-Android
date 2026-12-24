@@ -12,6 +12,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 class ReaderCanvasView @JvmOverloads constructor(
     context: Context,
@@ -50,7 +51,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
     private val selFillPaint = Paint().apply { color = Color.argb(90, 0, 120, 215) }
     private val selStrokePaint = Paint().apply {
@@ -103,12 +104,33 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distX: Float, distY: Float): Boolean {
+            if (mode != "prose" && scaleFactor <= 1.05f) {
+                return true
+            }
             panX -= distX
             panY -= distY
             clampPan()
             if (mode == "prose") updateCurrentProsePageFromScroll()
             invalidate()
             return true
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, velX: Float, velY: Float): Boolean {
+            if (mode != "prose" && scaleFactor <= 1.05f && e1 != null) {
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                if (abs(dx) > 90f && abs(dx) > abs(dy) * 1.3f && abs(velX) > 400f) {
+                    if (dx > 0) {
+                        // Swiped right
+                        if (mode == "manga_rtl") nextPage() else prevPage()
+                    } else {
+                        // Swiped left
+                        if (mode == "manga_rtl") prevPage() else nextPage()
+                    }
+                    return true
+                }
+            }
+            return false
         }
 
         override fun onLongPress(e: MotionEvent) {
@@ -183,7 +205,6 @@ class ReaderCanvasView @JvmOverloads constructor(
         onPageChanged?.invoke(currentPage + 1, total)
         invalidate()
     }
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearCache()
@@ -266,16 +287,18 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
-        val exactPhysW = (dest.width() * crispZoomScale).toInt().coerceIn(64, 2400)
+        val exactPhysW = (dest.width() * crispZoomScale).toInt().coerceIn(64, 3600)
         val targetKey = "${pageIndex}_${exactPhysW}_$theme"
         val exactBmp = bmpCache[targetKey]
 
         if (exactBmp != null && !exactBmp.isRecycled) {
             canvas.drawBitmap(exactBmp, null, dest, imgPaint)
+            if (mode != "prose" && pageIndex == currentPage) {
+                prefetchAdjacentPages(theme)
+            }
             return
         }
 
-        // While 1:1 Lanczos-3 renders in background, show any existing cached zoom of this page smoothly
         val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
             k.startsWith("${pageIndex}_") && k.endsWith("_$theme") && !v.isRecycled
         }?.value
@@ -286,6 +309,25 @@ class ReaderCanvasView @JvmOverloads constructor(
             canvas.drawRect(dest, slotPaint)
         }
         requestBitmapAsync(pageIndex, exactPhysW, theme, targetKey)
+    }
+
+    private fun prefetchAdjacentPages(theme: String) {
+        val eng = engine ?: return
+        val total = eng.pageCount
+        val neighbors = listOf(currentPage + 1, currentPage - 1)
+        for (adj in neighbors) {
+            if (adj in 0 until total) {
+                val aspect = eng.getPageAspectRatio(adj)
+                val vw = width * 0.98f
+                val vh = height * 0.98f
+                val fitW = if (vw / vh < aspect) vw else vh * aspect
+                val physW = fitW.toInt().coerceIn(64, 3600)
+                val key = "${adj}_${physW}_$theme"
+                if (!bmpCache.containsKey(key) && !pendingKeys.contains(key)) {
+                    requestBitmapAsync(adj, physW, theme, key)
+                }
+            }
+        }
     }
 
     private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
