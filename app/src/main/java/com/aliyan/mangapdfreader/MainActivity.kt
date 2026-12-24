@@ -24,6 +24,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,20 +51,31 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvTotalPages: TextView
 
     private var hudVisible = true
+    private var isOpeningPdf = false
     private var currentSelectedWord: String? = null
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private val hudHandler = Handler(Looper.getMainLooper())
     private val autoHideHudRunnable = Runnable { setHudVisibility(false) }
 
     private val openPdfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
-            if (engine.openDocument(uri)) {
-                canvasView.onDocumentLoaded()
-                scheduleHudAutoHide()
-            } else {
-                Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
+        if (uri == null || isOpeningPdf) return@registerForActivityResult
+        isOpeningPdf = true
+        aiSheet.closeAndWipe()
+        Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
+
+        ioExecutor.execute {
+            val opened = engine.openDocument(uri)
+            runOnUiThread {
+                isOpeningPdf = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (opened) {
+                    canvasView.onDocumentLoaded()
+                    scheduleHudAutoHide()
+                } else {
+                    Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -99,9 +111,12 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         scheduleHudAutoHide()
     }
+
     private fun setupListeners() {
         findViewById<Button>(R.id.btnOpenPdf).setOnClickListener {
-            openPdfLauncher.launch(arrayOf("application/pdf"))
+            if (!isOpeningPdf) {
+                openPdfLauncher.launch(arrayOf("application/pdf"))
+            }
         }
 
         btnModeMangaRtl.setOnClickListener { switchReadingMode("manga_rtl") }
@@ -176,8 +191,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startScreenSnip() {
+        if (canvasView.width <= 0 || canvasView.height <= 0) return
         setHudVisibility(false)
         hudHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
             val bmp = Bitmap.createBitmap(canvasView.width, canvasView.height, Bitmap.Config.ARGB_8888)
             val c = Canvas(bmp)
             canvasView.draw(c)
@@ -232,7 +249,7 @@ class MainActivity : AppCompatActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
-
+    
     private fun hideKeyboard() {
         etPageNumber.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -240,6 +257,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        hudHandler.removeCallbacksAndMessages(null)
+        ioExecutor.shutdownNow()
         aiSheet.closeAndWipe()
         engine.close()
         super.onDestroy()
