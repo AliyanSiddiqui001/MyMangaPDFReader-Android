@@ -1,0 +1,361 @@
+package com.aliyan.mangapdfreader
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.util.AttributeSet
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import java.util.concurrent.Executors
+
+class ReaderCanvasView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null
+) : View(context, attrs) {
+
+    var engine: PdfPageEngine? = null
+    var mode: String = "manga_rtl" // "manga_rtl", "comic_ltr", "prose"
+    var proseTheme: String = "original" // "original", "sepia", "black"
+    var currentPage: Int = 0
+        private set
+
+    var onPageChanged: ((Int, Int) -> Unit)? = null
+    var onWordSelected: ((String?) -> Unit)? = null
+    var onCenterTapped: (() -> Unit)? = null
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val bmpCache = mutableMapOf<String, Bitmap>()
+    private val pendingKeys = mutableSetOf<String>()
+
+    private var singlePageRect = RectF()
+    private val proseSlots = mutableListOf<RectF>()
+    private var proseTotalHeight = 0f
+
+    private var scaleFactor = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private var isZoomed250 = false
+
+    private var selectedWordRect: RectF? = null
+    private var selectedWordText: String? = null
+
+    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
+    private val selFillPaint = Paint().apply { color = Color.argb(90, 0, 120, 215) }
+    private val selStrokePaint = Paint().apply {
+        color = Color.argb(200, 0, 120, 215)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val prevScale = scaleFactor
+            scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(1f, 4f)
+            val ratio = scaleFactor / prevScale
+            panX = detector.focusX - (detector.focusX - panX) * ratio
+            panY = detector.focusY - (detector.focusY - panY) * ratio
+            clampPan()
+            invalidate()
+            return true
+        }
+    })
+
+    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            if (selectedWordText != null) {
+                clearSelection()
+                return true
+            }
+            onCenterTapped?.invoke()
+            return true
+        }
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (!isZoomed250 && scaleFactor < 1.5f) {
+                val target = 2.5f
+                val ratio = target / scaleFactor
+                scaleFactor = target
+                panX = e.x - (e.x - panX) * ratio
+                panY = e.y - (e.y - panY) * ratio
+                isZoomed250 = true
+            } else {
+                resetZoomAndPan()
+            }
+            clampPan()
+            invalidate()
+            return true
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distX: Float, distY: Float): Boolean {
+            panX -= distX
+            panY -= distY
+            clampPan()
+            if (mode == "prose") updateCurrentProsePageFromScroll()
+            invalidate()
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            handleLongPressWord(e.x, e.y)
+        }
+    })
+    fun onDocumentLoaded() {
+        clearCache()
+        currentPage = 0
+        resetZoomAndPan()
+        rebuildLayout()
+    }
+
+    fun setReadingMode(newMode: String) {
+        if (mode == newMode) return
+        mode = newMode
+        clearSelection()
+        resetZoomAndPan()
+        updateCanvasBackground()
+        rebuildLayout()
+    }
+
+    fun setTheme(newTheme: String) {
+        if (proseTheme == newTheme) return
+        proseTheme = newTheme
+        clearCache()
+        updateCanvasBackground()
+        invalidate()
+    }
+
+    private fun updateCanvasBackground() {
+        val bg = if (mode == "prose") {
+            when (proseTheme) {
+                "sepia" -> Color.parseColor("#E3D2C3")
+                "black" -> Color.parseColor("#000000")
+                else -> Color.parseColor("#141414")
+            }
+        } else {
+            Color.parseColor("#141414")
+        }
+        setBackgroundColor(bg)
+    }
+
+    fun nextPage() {
+        val total = engine?.pageCount ?: 0
+        if (currentPage < total - 1) goToPage(currentPage + 1)
+    }
+
+    fun prevPage() {
+        if (currentPage > 0) goToPage(currentPage - 1)
+    }
+
+    fun goToPage(targetIndex: Int) {
+        val total = engine?.pageCount ?: 0
+        if (total == 0) return
+        currentPage = targetIndex.coerceIn(0, total - 1)
+        clearSelection()
+        resetZoomAndPan()
+        if (mode == "prose" && currentPage in proseSlots.indices) {
+            panY = -proseSlots[currentPage].top
+            clampPan()
+        } else {
+            rebuildLayout()
+        }
+        onPageChanged?.invoke(currentPage + 1, total)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildLayout()
+    }
+
+    fun rebuildLayout() {
+        val eng = engine ?: return
+        val total = eng.pageCount
+        if (total == 0 || width <= 0 || height <= 0) return
+
+        if (mode != "prose") {
+            val aspect = eng.getPageAspectRatio(currentPage)
+            val vw = width * 0.98f
+            val vh = height * 0.98f
+            val fitW: Float
+            val fitH: Float
+            if (vw / vh < aspect) {
+                fitW = vw
+                fitH = vw / aspect
+            } else {
+                fitH = vh
+                fitW = vh * aspect
+            }
+            val left = (width - fitW) / 2f
+            val top = (height - fitH) / 2f
+            singlePageRect.set(left, top, left + fitW, top + fitH)
+        } else {
+            proseSlots.clear()
+            val slotW = width * 0.94f
+            val left = (width - slotW) / 2f
+            var y = 16f
+            val gap = 28f
+            for (i in 0 until total) {
+                val aspect = eng.getPageAspectRatio(i)
+                val slotH = slotW / aspect
+                proseSlots.add(RectF(left, y, left + slotW, y + slotH))
+                y += slotH + gap
+            }
+            proseTotalHeight = y
+        }
+        onPageChanged?.invoke(currentPage + 1, total)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val eng = engine ?: return
+        if (eng.pageCount == 0) return
+
+        canvas.save()
+        canvas.translate(panX, panY)
+        canvas.scale(scaleFactor, scaleFactor)
+
+        val activeTheme = if (mode == "prose") proseTheme else "original"
+
+        if (mode != "prose") {
+            drawPageInRect(canvas, currentPage, singlePageRect, activeTheme)
+        } else {
+            val visTop = (-panY) / scaleFactor - height
+            val visBot = (-panY + height) / scaleFactor + height
+            for (i in proseSlots.indices) {
+                val r = proseSlots[i]
+                if (r.bottom >= visTop && r.top <= visBot) {
+                    drawPageInRect(canvas, i, r, activeTheme)
+                }
+            }
+        }
+
+        selectedWordRect?.let {
+            canvas.drawRect(it, selFillPaint)
+            canvas.drawRect(it, selStrokePaint)
+        }
+        canvas.restore()
+    }
+
+    private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
+        val targetW = (dest.width() * scaleFactor.coerceAtMost(2.5f)).toInt().coerceAtLeast(300)
+        val bucketW = ((targetW + 199) / 200) * 200
+        val key = "${pageIndex}_${bucketW}_$theme"
+        val bmp = bmpCache[key]
+        if (bmp != null && !bmp.isRecycled) {
+            canvas.drawBitmap(bmp, null, dest, imgPaint)
+        } else {
+            canvas.drawRect(dest, slotPaint)
+            requestBitmapAsync(pageIndex, bucketW, theme, key)
+        }
+    }
+
+    private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
+        if (pendingKeys.contains(key)) return
+        pendingKeys.add(key)
+        executor.execute {
+            val bmp = engine?.renderPageBitmap(pageIndex, reqW, theme)
+            post {
+                pendingKeys.remove(key)
+                if (bmp != null) {
+                    if (bmpCache.size > 14) {
+                        val oldest = bmpCache.keys.first()
+                        bmpCache.remove(oldest)?.recycle()
+                    }
+                    bmpCache[key] = bmp
+                    invalidate()
+                }
+            }
+        }
+    }
+
+    private fun handleLongPressWord(touchX: Float, touchY: Float) {
+        val eng = engine ?: return
+        val sceneX = (touchX - panX) / scaleFactor
+        val sceneY = (touchY - panY) / scaleFactor
+
+        val targetPage = if (mode != "prose") currentPage else {
+            proseSlots.indexOfFirst { it.contains(sceneX, sceneY) }.takeIf { it >= 0 } ?: return
+        }
+        val pageRect = if (mode != "prose") singlePageRect else proseSlots[targetPage]
+        if (!pageRect.contains(sceneX, sceneY)) return
+
+        val normX = (sceneX - pageRect.left) / pageRect.width()
+        val normY = (sceneY - pageRect.top) / pageRect.height()
+
+        for (wb in eng.getNormalizedWords(targetPage)) {
+            val pad = 0.015f
+            if (normX in (wb.rect.left - pad)..(wb.rect.right + pad) &&
+                normY in (wb.rect.top - pad)..(wb.rect.bottom + pad)
+            ) {
+                selectedWordRect = RectF(
+                    pageRect.left + wb.rect.left * pageRect.width(),
+                    pageRect.top + wb.rect.top * pageRect.height(),
+                    pageRect.left + wb.rect.right * pageRect.width(),
+                    pageRect.top + wb.rect.bottom * pageRect.height()
+                )
+                selectedWordText = wb.text
+                onWordSelected?.invoke(wb.text)
+                invalidate()
+                return
+            }
+        }
+    }
+
+    private fun updateCurrentProsePageFromScroll() {
+        val centerSceneY = (-panY + height / 2f) / scaleFactor
+        for (i in proseSlots.indices) {
+            if (centerSceneY in proseSlots[i].top..proseSlots[i].bottom) {
+                if (currentPage != i) {
+                    currentPage = i
+                    onPageChanged?.invoke(currentPage + 1, proseSlots.size)
+                }
+                break
+            }
+        }
+    }
+
+    private fun clampPan() {
+        val contentW = width * scaleFactor
+        val contentH = if (mode == "prose") proseTotalHeight * scaleFactor else height * scaleFactor
+        val marginX = width * 0.06f
+        val marginY = height * 0.06f
+        panX = if (contentW <= width) (width - contentW) / 2f else panX.coerceIn(width - contentW - marginX, marginX)
+        panY = if (contentH <= height) (height - contentH) / 2f else panY.coerceIn(height - contentH - marginY, marginY)
+    }
+
+    private fun resetZoomAndPan() {
+        scaleFactor = 1f
+        panX = 0f
+        panY = 0f
+        isZoomed250 = false
+    }
+
+    fun clearSelection() {
+        selectedWordRect = null
+        selectedWordText = null
+        onWordSelected?.invoke(null)
+        invalidate()
+    }
+
+    private fun clearCache() {
+        bmpCache.values.forEach { if (!it.isRecycled) it.recycle() }
+        bmpCache.clear()
+        pendingKeys.clear()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        gestureDetector.onTouchEvent(event)
+        return true
+    }
+}
+
