@@ -37,6 +37,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var proseTotalHeight = 0f
 
     private var scaleFactor = 1f
+    private var crispZoomScale = 1f
     private var panX = 0f
     private var panY = 0f
     private var isZoomed250 = false
@@ -44,7 +45,12 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var selectedWordRect: RectF? = null
     private var selectedWordText: String? = null
 
-    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val crispPassRunnable = Runnable {
+        crispZoomScale = scaleFactor
+        invalidate()
+    }
+
+    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
     private val selFillPaint = Paint().apply { color = Color.argb(90, 0, 120, 215) }
     private val selStrokePaint = Paint().apply {
@@ -61,6 +67,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX = detector.focusX - (detector.focusX - panX) * ratio
             panY = detector.focusY - (detector.focusY - panY) * ratio
             clampPan()
+            scheduleCrispLanczosPass()
             invalidate()
             return true
         }
@@ -90,6 +97,7 @@ class ReaderCanvasView @JvmOverloads constructor(
                 resetZoomAndPan()
             }
             clampPan()
+            crispZoomScale = scaleFactor
             invalidate()
             return true
         }
@@ -107,6 +115,11 @@ class ReaderCanvasView @JvmOverloads constructor(
             handleLongPressWord(e.x, e.y)
         }
     })
+
+    private fun scheduleCrispLanczosPass() {
+        removeCallbacks(crispPassRunnable)
+        postDelayed(crispPassRunnable, 120L)
+    }
 
     fun onDocumentLoaded() {
         clearCache()
@@ -170,9 +183,16 @@ class ReaderCanvasView @JvmOverloads constructor(
         onPageChanged?.invoke(currentPage + 1, total)
         invalidate()
     }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        clearCache()
+        resetZoomAndPan()
         rebuildLayout()
+        if (mode == "prose" && currentPage in proseSlots.indices) {
+            panY = -proseSlots[currentPage].top
+            clampPan()
+        }
     }
 
     fun rebuildLayout() {
@@ -246,16 +266,26 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
-        val targetW = (dest.width() * scaleFactor.coerceAtMost(2.5f)).toInt().coerceAtLeast(300)
-        val bucketW = ((targetW + 199) / 200) * 200
-        val key = "${pageIndex}_${bucketW}_$theme"
-        val bmp = bmpCache[key]
-        if (bmp != null && !bmp.isRecycled) {
-            canvas.drawBitmap(bmp, null, dest, imgPaint)
+        val exactPhysW = (dest.width() * crispZoomScale).toInt().coerceIn(64, 2400)
+        val targetKey = "${pageIndex}_${exactPhysW}_$theme"
+        val exactBmp = bmpCache[targetKey]
+
+        if (exactBmp != null && !exactBmp.isRecycled) {
+            canvas.drawBitmap(exactBmp, null, dest, imgPaint)
+            return
+        }
+
+        // While 1:1 Lanczos-3 renders in background, show any existing cached zoom of this page smoothly
+        val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
+            k.startsWith("${pageIndex}_") && k.endsWith("_$theme") && !v.isRecycled
+        }?.value
+
+        if (fallbackBmp != null) {
+            canvas.drawBitmap(fallbackBmp, null, dest, imgPaint)
         } else {
             canvas.drawRect(dest, slotPaint)
-            requestBitmapAsync(pageIndex, bucketW, theme, key)
         }
+        requestBitmapAsync(pageIndex, exactPhysW, theme, targetKey)
     }
 
     private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
@@ -349,7 +379,9 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun resetZoomAndPan() {
+        removeCallbacks(crispPassRunnable)
         scaleFactor = 1f
+        crispZoomScale = 1f
         panX = 0f
         panY = 0f
         isZoomed250 = false
@@ -363,6 +395,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun clearCache() {
+        removeCallbacks(crispPassRunnable)
         val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
         pendingKeys.clear()
@@ -381,4 +414,3 @@ class ReaderCanvasView @JvmOverloads constructor(
         return true
     }
 }
-
