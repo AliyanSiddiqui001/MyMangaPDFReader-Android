@@ -223,8 +223,7 @@ class PdfPageEngine(private val context: Context) {
                 val pageH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
 
                 stext = page.toStructuredText()
-                for (block in stext.blocks) {
-                    if (block.type != com.artifex.mupdf.fitz.StructuredText.BLOCK_TEXT) continue
+                for (block in stext.blocks)
                     for (line in block.lines) {
                         val wordBuf = StringBuilder()
                         var wordRect: RectF? = null
