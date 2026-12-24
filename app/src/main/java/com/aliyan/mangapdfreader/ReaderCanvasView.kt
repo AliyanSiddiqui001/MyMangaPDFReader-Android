@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
@@ -30,7 +29,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     var onCenterTapped: (() -> Unit)? = null
 
     private val executor = Executors.newSingleThreadExecutor()
-    private val bmpCache = mutableMapOf<String, Bitmap>()
+    private val bmpCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
     private val pendingKeys = mutableSetOf<String>()
 
     private var singlePageRect = RectF()
@@ -108,10 +107,12 @@ class ReaderCanvasView @JvmOverloads constructor(
             handleLongPressWord(e.x, e.y)
         }
     })
+
     fun onDocumentLoaded() {
         clearCache()
         currentPage = 0
         resetZoomAndPan()
+        updateCanvasBackground()
         rebuildLayout()
     }
 
@@ -136,7 +137,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val bg = if (mode == "prose") {
             when (proseTheme) {
                 "sepia" -> Color.parseColor("#E3D2C3")
-                "black" -> Color.parseColor("#000000")
+                "black" -> Color.parseColor("#0B0B0B")
                 else -> Color.parseColor("#141414")
             }
         } else {
@@ -169,7 +170,6 @@ class ReaderCanvasView @JvmOverloads constructor(
         onPageChanged?.invoke(currentPage + 1, total)
         invalidate()
     }
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         rebuildLayout()
@@ -265,10 +265,13 @@ class ReaderCanvasView @JvmOverloads constructor(
             val bmp = engine?.renderPageBitmap(pageIndex, reqW, theme)
             post {
                 pendingKeys.remove(key)
-                if (bmp != null) {
-                    if (bmpCache.size > 14) {
-                        val oldest = bmpCache.keys.first()
-                        bmpCache.remove(oldest)?.recycle()
+                if (bmp != null && !bmp.isRecycled) {
+                    while (bmpCache.size >= 6) {
+                        val eldestKey = bmpCache.keys.firstOrNull() ?: break
+                        val evicted = bmpCache.remove(eldestKey)
+                        if (evicted != null && !evicted.isRecycled) {
+                            evicted.recycle()
+                        }
                     }
                     bmpCache[key] = bmp
                     invalidate()
@@ -285,27 +288,40 @@ class ReaderCanvasView @JvmOverloads constructor(
         val targetPage = if (mode != "prose") currentPage else {
             proseSlots.indexOfFirst { it.contains(sceneX, sceneY) }.takeIf { it >= 0 } ?: return
         }
-        val pageRect = if (mode != "prose") singlePageRect else proseSlots[targetPage]
+        val pageRect = if (mode != "prose") RectF(singlePageRect) else RectF(proseSlots[targetPage])
         if (!pageRect.contains(sceneX, sceneY)) return
 
         val normX = (sceneX - pageRect.left) / pageRect.width()
         val normY = (sceneY - pageRect.top) / pageRect.height()
 
-        for (wb in eng.getNormalizedWords(targetPage)) {
+        executor.execute {
+            val words = eng.getNormalizedWords(targetPage)
+            var matchedRect: RectF? = null
+            var matchedText: String? = null
             val pad = 0.015f
-            if (normX in (wb.rect.left - pad)..(wb.rect.right + pad) &&
-                normY in (wb.rect.top - pad)..(wb.rect.bottom + pad)
-            ) {
-                selectedWordRect = RectF(
-                    pageRect.left + wb.rect.left * pageRect.width(),
-                    pageRect.top + wb.rect.top * pageRect.height(),
-                    pageRect.left + wb.rect.right * pageRect.width(),
-                    pageRect.top + wb.rect.bottom * pageRect.height()
-                )
-                selectedWordText = wb.text
-                onWordSelected?.invoke(wb.text)
-                invalidate()
-                return
+
+            for (wb in words) {
+                if (normX in (wb.rect.left - pad)..(wb.rect.right + pad) &&
+                    normY in (wb.rect.top - pad)..(wb.rect.bottom + pad)
+                ) {
+                    matchedRect = RectF(
+                        pageRect.left + wb.rect.left * pageRect.width(),
+                        pageRect.top + wb.rect.top * pageRect.height(),
+                        pageRect.left + wb.rect.right * pageRect.width(),
+                        pageRect.top + wb.rect.bottom * pageRect.height()
+                    )
+                    matchedText = wb.text
+                    break
+                }
+            }
+
+            post {
+                if (matchedRect != null && matchedText != null) {
+                    selectedWordRect = matchedRect
+                    selectedWordText = matchedText
+                    onWordSelected?.invoke(matchedText)
+                    invalidate()
+                }
             }
         }
     }
@@ -347,9 +363,16 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun clearCache() {
-        bmpCache.values.forEach { if (!it.isRecycled) it.recycle() }
+        val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
         pendingKeys.clear()
+        toRecycle.forEach { if (!it.isRecycled) it.recycle() }
+    }
+
+    override fun onDetachedFromWindow() {
+        clearCache()
+        executor.shutdownNow()
+        super.onDetachedFromWindow()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
