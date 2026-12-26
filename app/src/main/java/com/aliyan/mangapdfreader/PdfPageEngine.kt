@@ -128,7 +128,6 @@ class PdfPageEngine(private val context: Context) {
         pdfDoc: PDFDocument,
         pdfPage: PDFPage
     ): Bitmap? {
-        var imgObj: PDFObject? = null
         var fitzImg: com.artifex.mupdf.fitz.Image? = null
         var rawPix: com.artifex.mupdf.fitz.Pixmap? = null
         var rgbPix: com.artifex.mupdf.fitz.Pixmap? = null
@@ -143,7 +142,8 @@ class PdfPageEngine(private val context: Context) {
             var imageCount = 0
 
             for (i in 0 until count) {
-                val valObj = xobjDict.getVal(i) ?: continue
+                val keyObj = xobjDict.getKey(i) ?: continue
+                val valObj = xobjDict.get(keyObj) ?: continue
                 val subtype = valObj.get("Subtype")?.asName()
                 if (subtype == "Image") {
                     imageCount++
@@ -153,18 +153,17 @@ class PdfPageEngine(private val context: Context) {
 
             if (imageCount != 1 || singleImageRef == null) return null
 
-            imgObj = singleImageRef
-            fitzImg = pdfDoc.loadImage(imgObj)
+            fitzImg = pdfDoc.loadImage(singleImageRef)
             rawPix = fitzImg.toPixmap()
 
             val targetPix = if (rawPix.colorSpace != null &&
                 rawPix.colorSpace == ColorSpace.DeviceRGB &&
-                rawPix.alpha == 0 &&
-                rawPix.n == 3
+                !rawPix.alpha &&
+                rawPix.numberOfComponents == 3
             ) {
                 rawPix
             } else {
-                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB, false)
+                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB, null, null, null, false)
                 rgbPix
             }
 
