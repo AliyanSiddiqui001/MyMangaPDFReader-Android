@@ -162,7 +162,7 @@ class PdfPageEngine(private val context: Context) {
             ) {
                 rawPix
             } else {
-                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB, null, 0, 0, false)
+                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB)
                 rgbPix
             }
 
