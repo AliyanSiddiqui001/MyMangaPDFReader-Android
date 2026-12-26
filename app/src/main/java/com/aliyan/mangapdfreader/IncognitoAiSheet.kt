@@ -29,16 +29,16 @@ class IncognitoAiSheet(private val context: Context) {
     private var dialog: Dialog? = null
     private var webView: WebView? = null
 
-    private val mobileChromeUa =
-        "Mozilla/5.0 (Linux; Android 14; moto g84 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-
+    private val desktopChromeUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    
     fun searchText(selectedText: String) {
         val clean = selectedText.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return
 
         val url = Uri.Builder()
             .scheme("https")
-            .authority("https://google.com")
+            .authority("www.google.com")
             .path("/search")
             .appendQueryParameter("q", "Define \"$clean\"")
             .appendQueryParameter("udm", "50")
@@ -55,7 +55,7 @@ class IncognitoAiSheet(private val context: Context) {
 
         val url = Uri.Builder()
             .scheme("https")
-            .authority("https://google.com")
+            .authority("www.google.com")
             .path("/search")
             .appendQueryParameter("udm", "50")
             .build()
@@ -124,8 +124,8 @@ class IncognitoAiSheet(private val context: Context) {
 
         val dialogWidthRatio = if (isLandscape) 0.78 else 0.94
         val webViewHeightRatio = if (isLandscape) 0.74 else 0.68
-        val adaptiveTextZoom = if (isLandscape) 85 else 115
-
+        val adaptiveTextZoom = if (isLandscape) 95 else 145
+        
         val d = Dialog(context)
         d.requestWindowFeature(Window.FEATURE_NO_TITLE)
         d.setCanceledOnTouchOutside(true)
@@ -168,9 +168,9 @@ class IncognitoAiSheet(private val context: Context) {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            settings.userAgentString = mobileChromeUa
-            settings.useWideViewPort = false
-            settings.loadWithOverviewMode = false
+            settings.userAgentString = desktopChromeUa
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
             settings.textZoom = adaptiveTextZoom
 
             webViewClient = object : WebViewClient() {
