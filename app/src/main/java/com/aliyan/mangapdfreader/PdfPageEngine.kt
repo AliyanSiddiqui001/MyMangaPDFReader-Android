@@ -142,8 +142,7 @@ class PdfPageEngine(private val context: Context) {
             var imageCount = 0
 
             for (i in 0 until count) {
-                val keyObj = xobjDict.getKey(i) ?: continue
-                val valObj = xobjDict.get(keyObj) ?: continue
+                val valObj = xobjDict.get(i) ?: continue
                 val subtype = valObj.get("Subtype")?.asName()
                 if (subtype == "Image") {
                     imageCount++
@@ -163,7 +162,7 @@ class PdfPageEngine(private val context: Context) {
             ) {
                 rawPix
             } else {
-                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB, null, null, null, false)
+                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB, null, 0, 0, false)
                 rgbPix
             }
 
