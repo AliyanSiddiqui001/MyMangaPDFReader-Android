@@ -59,7 +59,8 @@ class ReaderCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val crispPaint = Paint().apply { isFilterBitmap = false }
+    private val previewPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
     private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(85, 0, 120, 215)
@@ -344,7 +345,8 @@ class ReaderCanvasView @JvmOverloads constructor(
         val exactBmp = bmpCache[targetKey]
 
         if (exactBmp != null && !exactBmp.isRecycled) {
-            canvas.drawBitmap(exactBmp, null, dest, imgPaint)
+            val activePaint = if (crispZoomScale == scaleFactor) crispPaint else previewPaint
+            canvas.drawBitmap(exactBmp, null, dest, activePaint)
             if (mode != "prose" && pageIndex == currentPage) {
                 prefetchAdjacentPages(theme)
             }
@@ -356,7 +358,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         }?.value
 
         if (fallbackBmp != null) {
-            canvas.drawBitmap(fallbackBmp, null, dest, imgPaint)
+            canvas.drawBitmap(fallbackBmp, null, dest, previewPaint)
         } else {
             canvas.drawRect(dest, slotPaint)
         }
