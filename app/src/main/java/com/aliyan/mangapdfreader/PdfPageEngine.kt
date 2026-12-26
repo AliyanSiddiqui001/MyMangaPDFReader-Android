@@ -124,6 +124,33 @@ class PdfPageEngine(private val context: Context) {
             }
         }
     }
+    private fun findSingleImageRef(resObj: PDFObject?, depth: Int = 0): PDFObject? {
+        if (resObj == null || depth > 3) return null
+        val xobjDict = resObj.get("XObject") ?: return null
+        if (!xobjDict.isDictionary) return null
+
+        val count = xobjDict.size()
+        var foundImg: PDFObject? = null
+        var imgCount = 0
+
+        for (i in 0 until count) {
+            val valObj = xobjDict.get(i) ?: continue
+            val subtype = valObj.get("Subtype")?.asName()
+            if (subtype == "Image") {
+                imgCount++
+                foundImg = valObj
+            } else if (subtype == "Form") {
+                val nestedRes = valObj.get("Resources")
+                val nestedImg = findSingleImageRef(nestedRes, depth + 1)
+                if (nestedImg != null) {
+                    imgCount++
+                    foundImg = nestedImg
+                }
+            }
+        }
+        return if (imgCount == 1) foundImg else null
+    }
+
     private fun extractUntouchedEmbeddedBitmap(
         pdfDoc: PDFDocument,
         pdfPage: PDFPage
@@ -133,23 +160,7 @@ class PdfPageEngine(private val context: Context) {
         return try {
             val pageObj = pdfPage.getObject() ?: return null
             val resObj = pageObj.get("Resources") ?: return null
-            val xobjDict = resObj.get("XObject") ?: return null
-            if (!xobjDict.isDictionary) return null
-
-            val count = xobjDict.size()
-            var singleImageRef: PDFObject? = null
-            var imageCount = 0
-
-            for (i in 0 until count) {
-                val valObj = xobjDict.get(i) ?: continue
-                val subtype = valObj.get("Subtype")?.asName()
-                if (subtype == "Image") {
-                    imageCount++
-                    singleImageRef = valObj
-                }
-            }
-
-            if (imageCount != 1 || singleImageRef == null) return null
+            val singleImageRef = findSingleImageRef(resObj) ?: return null
 
             fitzImg = pdfDoc.loadImage(singleImageRef)
             rawPix = fitzImg.toPixmap()
