@@ -130,7 +130,6 @@ class PdfPageEngine(private val context: Context) {
     ): Bitmap? {
         var fitzImg: com.artifex.mupdf.fitz.Image? = null
         var rawPix: com.artifex.mupdf.fitz.Pixmap? = null
-        var rgbPix: com.artifex.mupdf.fitz.Pixmap? = null
         return try {
             val pageObj = pdfPage.getObject() ?: return null
             val resObj = pageObj.get("Resources") ?: return null
@@ -155,33 +154,36 @@ class PdfPageEngine(private val context: Context) {
             fitzImg = pdfDoc.loadImage(singleImageRef)
             rawPix = fitzImg.toPixmap()
 
-            val targetPix = if (rawPix.colorSpace != null &&
-                rawPix.colorSpace == ColorSpace.DeviceRGB &&
-                !rawPix.alpha &&
-                rawPix.numberOfComponents == 3
-            ) {
-                rawPix
-            } else {
-                rgbPix = rawPix.convertToColorSpace(ColorSpace.DeviceRGB)
-                rgbPix
-            }
-
-            val w = targetPix.width
-            val h = targetPix.height
+            val w = rawPix.width
+            val h = rawPix.height
+            val n = rawPix.numberOfComponents
+            val hasAlpha = rawPix.alpha
             if (w < 100 || h < 100) return null
 
-            val samples = targetPix.samples
-            val stride = targetPix.stride
+            val samples = rawPix.samples
+            val stride = rawPix.stride
             val pixels = IntArray(w * h)
 
             for (y in 0 until h) {
                 val rowStart = y * stride
                 val dstStart = y * w
                 for (x in 0 until w) {
-                    val idx = rowStart + x * 3
-                    val r = samples[idx].toInt() and 0xFF
-                    val g = samples[idx + 1].toInt() and 0xFF
-                    val b = samples[idx + 2].toInt() and 0xFF
+                    val idx = rowStart + x * n
+                    val r: Int
+                    val g: Int
+                    val b: Int
+                    if (n >= 3 && (!hasAlpha || n >= 4)) {
+                        r = samples[idx].toInt() and 0xFF
+                        g = samples[idx + 1].toInt() and 0xFF
+                        b = samples[idx + 2].toInt() and 0xFF
+                    } else if (n == 1 || (n == 2 && hasAlpha)) {
+                        val gray = samples[idx].toInt() and 0xFF
+                        r = gray
+                        g = gray
+                        b = gray
+                    } else {
+                        return null
+                    }
                     pixels[dstStart + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
@@ -192,7 +194,6 @@ class PdfPageEngine(private val context: Context) {
         } catch (_: Throwable) {
             null
         } finally {
-            try { rgbPix?.destroy() } catch (_: Throwable) {}
             try { rawPix?.destroy() } catch (_: Throwable) {}
             try { fitzImg?.destroy() } catch (_: Throwable) {}
         }
