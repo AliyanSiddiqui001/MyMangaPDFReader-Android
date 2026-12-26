@@ -79,7 +79,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             if (draggingHandle != 0) return false
             val prevScale = scaleFactor
-            scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(1f, 4f)
+            scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(1f, 8f)
             val ratio = scaleFactor / prevScale
             panX = detector.focusX - (detector.focusX - panX) * ratio
             panY = detector.focusY - (detector.focusY - panY) * ratio
@@ -107,11 +107,18 @@ class ReaderCanvasView @JvmOverloads constructor(
                 clearSelection()
                 return true
             }
-            if (!isZoomed250 && scaleFactor < 1.5f) {
-                val target = 2.5f
+            if (!isZoomed250 && scaleFactor < 1.35f) {
+                val target = 2.85f
                 val ratio = target / scaleFactor
                 scaleFactor = target
-                panX = e.x - (e.x - panX) * ratio
+
+                // Lock horizontally to the exact middle of the picture regardless of tap X
+                val pageCenterX = if (mode != "prose" && singlePageRect.width() > 0f) {
+                    singlePageRect.centerX()
+                } else {
+                    width / 2f
+                }
+                panX = (width / 2f) - pageCenterX * scaleFactor
                 panY = e.y - (e.y - panY) * ratio
                 isZoomed250 = true
             } else {
