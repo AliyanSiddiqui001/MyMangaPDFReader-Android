@@ -14,6 +14,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.hypot
 
 class ReaderCanvasView @JvmOverloads constructor(
@@ -41,6 +42,8 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private var scaleFactor = 1f
     private var crispZoomScale = 1f
+    private var crispPanX = 0f
+    private var crispPanY = 0f
     private var panX = 0f
     private var panY = 0f
     private var isZoomed250 = false
@@ -56,6 +59,8 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private val crispPassRunnable = Runnable {
         crispZoomScale = scaleFactor
+        crispPanX = panX
+        crispPanY = panY
         invalidate()
     }
 
@@ -126,6 +131,8 @@ class ReaderCanvasView @JvmOverloads constructor(
             }
             clampPan()
             crispZoomScale = scaleFactor
+            crispPanX = panX
+            crispPanY = panY
             invalidate()
             return true
         }
@@ -138,6 +145,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX -= distX
             panY -= distY
             clampPan()
+            scheduleCrispLanczosPass()
             if (mode == "prose") updateCurrentProsePageFromScroll()
             invalidate()
             return true
@@ -347,29 +355,108 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
-        val exactPhysW = (dest.width() * crispZoomScale).toInt().coerceIn(64, 3600)
-        val targetKey = "${pageIndex}_${exactPhysW}_$theme"
-        val exactBmp = bmpCache[targetKey]
+        val basePhysW = dest.width().toInt().coerceIn(64, 3600)
+        val targetKey = "${pageIndex}_${basePhysW}_$theme"
+        val baseBmp = bmpCache[targetKey]
 
-        if (exactBmp != null && !exactBmp.isRecycled) {
-            val activePaint = if (crispZoomScale == scaleFactor) crispPaint else previewPaint
-            canvas.drawBitmap(exactBmp, null, dest, activePaint)
+        if (baseBmp != null && !baseBmp.isRecycled) {
+            canvas.drawBitmap(baseBmp, null, dest, previewPaint)
             if (mode != "prose" && pageIndex == currentPage) {
                 prefetchAdjacentPages(theme)
             }
-            return
-        }
-
-        val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
-            k.startsWith("${pageIndex}_") && k.endsWith("_$theme") && !v.isRecycled
-        }?.value
-
-        if (fallbackBmp != null) {
-            canvas.drawBitmap(fallbackBmp, null, dest, previewPaint)
         } else {
-            canvas.drawRect(dest, slotPaint)
+            val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
+                k.startsWith("${pageIndex}_") && k.endsWith("_$theme") && !v.isRecycled
+            }?.value
+
+            if (fallbackBmp != null) {
+                canvas.drawBitmap(fallbackBmp, null, dest, previewPaint)
+            } else {
+                canvas.drawRect(dest, slotPaint)
+            }
+            requestBitmapAsync(pageIndex, basePhysW, theme, targetKey)
         }
-        requestBitmapAsync(pageIndex, exactPhysW, theme, targetKey)
+        drawCrispVisibleRegion(canvas, pageIndex, dest, theme)
+    }
+
+    private fun drawCrispVisibleRegion(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
+        if (abs(scaleFactor - crispZoomScale) > 0.001f ||
+            abs(panX - crispPanX) > 0.5f || abs(panY - crispPanY) > 0.5f
+        ) return
+
+        val viewInScene = RectF(
+            -panX / scaleFactor,
+            -panY / scaleFactor,
+            (width - panX) / scaleFactor,
+            (height - panY) / scaleFactor
+        )
+        val visible = RectF(
+            maxOf(dest.left, viewInScene.left),
+            maxOf(dest.top, viewInScene.top),
+            minOf(dest.right, viewInScene.right),
+            minOf(dest.bottom, viewInScene.bottom)
+        )
+        if (visible.width() <= 0f || visible.height() <= 0f) return
+
+        val normalized = RectF(
+            ((visible.left - dest.left) / dest.width()).coerceIn(0f, 1f),
+            ((visible.top - dest.top) / dest.height()).coerceIn(0f, 1f),
+            ((visible.right - dest.left) / dest.width()).coerceIn(0f, 1f),
+            ((visible.bottom - dest.top) / dest.height()).coerceIn(0f, 1f)
+        )
+        val targetWidth = ceil(visible.width() * scaleFactor).toInt().coerceAtLeast(1)
+        val targetHeight = ceil(visible.height() * scaleFactor).toInt().coerceAtLeast(1)
+        val regionKey = listOf(
+            "region", pageIndex, theme,
+            (normalized.left * 10_000).toInt(),
+            (normalized.top * 10_000).toInt(),
+            (normalized.right * 10_000).toInt(),
+            (normalized.bottom * 10_000).toInt(),
+            targetWidth, targetHeight
+        ).joinToString("_")
+        val regionBitmap = bmpCache[regionKey]
+        if (regionBitmap != null && !regionBitmap.isRecycled) {
+            canvas.drawBitmap(regionBitmap, null, visible, previewPaint)
+        } else {
+            requestRegionBitmapAsync(
+                pageIndex,
+                normalized,
+                targetWidth,
+                targetHeight,
+                theme,
+                regionKey
+            )
+        }
+    }
+
+    private fun requestRegionBitmapAsync(
+        pageIndex: Int,
+        normalizedRegion: RectF,
+        targetWidth: Int,
+        targetHeight: Int,
+        theme: String,
+        key: String
+    ) {
+        if (pendingKeys.contains(key)) return
+        pendingKeys.add(key)
+        val region = RectF(normalizedRegion)
+        executor.execute {
+            val bmp = engine?.renderPageRegionBitmap(pageIndex, region, targetWidth, targetHeight, theme)
+            post {
+                pendingKeys.remove(key)
+                if (bmp != null && !bmp.isRecycled) {
+                    while (bmpCache.size >= 6) {
+                        val eldestKey = bmpCache.keys.firstOrNull() ?: break
+                        val evicted = bmpCache.remove(eldestKey)
+                        if (evicted != null && !evicted.isRecycled) {
+                            evicted.recycle()
+                        }
+                    }
+                    bmpCache[key] = bmp
+                    invalidate()
+                }
+            }
+        }
     }
 
     private fun prefetchAdjacentPages(theme: String) {
@@ -527,6 +614,8 @@ class ReaderCanvasView @JvmOverloads constructor(
         removeCallbacks(crispPassRunnable)
         scaleFactor = 1f
         crispZoomScale = 1f
+        crispPanX = 0f
+        crispPanY = 0f
         panX = 0f
         panY = 0f
         isZoomed250 = false

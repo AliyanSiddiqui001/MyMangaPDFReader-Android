@@ -16,6 +16,8 @@ import com.artifex.mupdf.fitz.SeekableInputStream
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import java.io.FileInputStream
 import java.nio.ByteBuffer
+import kotlin.math.ceil
+import kotlin.math.sqrt
 
 data class WordBox(val rect: RectF, val text: String)
 
@@ -301,6 +303,85 @@ class PdfPageEngine(private val context: Context) {
             } catch (t: Throwable) {
                 t.printStackTrace()
                 null
+            }
+        }
+    }
+
+    fun renderPageRegionBitmap(
+        pageIndex: Int,
+        normalizedRegion: RectF,
+        targetWidth: Int,
+        targetHeight: Int,
+        proseTheme: String
+    ): Bitmap? {
+        synchronized(this) {
+            val d = doc ?: return null
+            if (pageIndex !in 0 until pageCount) return null
+
+            var page: com.artifex.mupdf.fitz.Page? = null
+            var dev: AndroidDrawDevice? = null
+            var renderBmp: Bitmap? = null
+            return try {
+                val loadedPage = d.loadPage(pageIndex)
+                page = loadedPage
+                val bounds = loadedPage.bounds
+                val pageW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
+                val pageH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
+                val left = normalizedRegion.left.coerceIn(0f, 1f)
+                val top = normalizedRegion.top.coerceIn(0f, 1f)
+                val right = normalizedRegion.right.coerceIn(left, 1f)
+                val bottom = normalizedRegion.bottom.coerceIn(top, 1f)
+                if (right <= left || bottom <= top) return null
+
+                val outputScale = minOf(
+                    1f,
+                    4096f / targetWidth.coerceAtLeast(1),
+                    4096f / targetHeight.coerceAtLeast(1),
+                    sqrt(4_000_000f / (targetWidth.toFloat().coerceAtLeast(1f) * targetHeight.coerceAtLeast(1)))
+                )
+                val outputW = (targetWidth * outputScale).toInt().coerceAtLeast(1)
+                val outputH = (targetHeight * outputScale).toInt().coerceAtLeast(1)
+                val renderScale = minOf(
+                    1.5f,
+                    4096f / outputW,
+                    4096f / outputH,
+                    sqrt(6_000_000f / (outputW.toFloat() * outputH))
+                ).coerceAtLeast(1f)
+                val renderW = ceil(outputW * renderScale).toInt().coerceAtLeast(1)
+                val renderH = ceil(outputH * renderScale).toInt().coerceAtLeast(1)
+
+                val cropX0 = bounds.x0 + pageW * left
+                val cropY0 = bounds.y0 + pageH * top
+                val cropW = pageW * (right - left)
+                val cropH = pageH * (bottom - top)
+                val scaleX = renderW / cropW
+                val scaleY = renderH / cropH
+
+                val rendered = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
+                renderBmp = rendered
+                rendered.eraseColor(Color.WHITE)
+                val device = AndroidDrawDevice(rendered, 0, 0, 0, 0, renderW, renderH)
+                dev = device
+                loadedPage.run(
+                    device,
+                    Matrix(scaleX, 0f, 0f, scaleY, -cropX0 * scaleX, -cropY0 * scaleY),
+                    null
+                )
+                device.close()
+                device.destroy()
+                dev = null
+
+                val result = LanczosResampler.resize(rendered, outputW, outputH)
+                rendered.recycle()
+                renderBmp = null
+                if (proseTheme == "original") result else applyProseTheme(result, proseTheme)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                null
+            } finally {
+                try { dev?.destroy() } catch (_: Throwable) {}
+                try { renderBmp?.recycle() } catch (_: Throwable) {}
+                try { page?.destroy() } catch (_: Throwable) {}
             }
         }
     }
