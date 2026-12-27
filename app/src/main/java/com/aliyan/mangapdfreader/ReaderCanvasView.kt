@@ -31,10 +31,13 @@ class ReaderCanvasView @JvmOverloads constructor(
     var onWordSelected: ((String?) -> Unit)? = null
     var onCenterTapped: (() -> Unit)? = null
 
+    // Keep this executor alive for the lifetime of the View. A View can be
+    // detached and attached again; shutting this executor down on detach
+    // would make all later rendering and text-selection requests fail.
     private val executor = Executors.newSingleThreadExecutor()
 
-    // Full-page bitmaps are previews/base layers. Zoom tiles are rendered separately
-    // for the visible part of a page at the current screen resolution.
+    // Full-page bitmaps are previews/base layers. Zoom tiles are rendered
+    // separately for the visible part of a page at the current screen resolution.
     private val bmpCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
     private val pendingKeys = mutableSetOf<String>()
     private val tileCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
@@ -500,12 +503,17 @@ class ReaderCanvasView @JvmOverloads constructor(
             qBottom / 1000f
         )
 
-        val requestedWidth = (visibleRect.width() * scaleFactor)
-            .roundToInt()
-            .coerceIn(64, 4096)
-        val requestedHeight = (visibleRect.height() * scaleFactor)
-            .roundToInt()
-            .coerceIn(64, 4096)
+        // Preserve the visible region's aspect ratio when applying the
+        // maximum tile dimension. Independent width/height caps would distort it.
+        val rawWidth = (visibleRect.width() * scaleFactor).roundToInt().coerceAtLeast(1)
+        val rawHeight = (visibleRect.height() * scaleFactor).roundToInt().coerceAtLeast(1)
+        val dimensionScale = minOf(
+            1f,
+            4096f / rawWidth.toFloat(),
+            4096f / rawHeight.toFloat()
+        )
+        val requestedWidth = (rawWidth * dimensionScale).roundToInt().coerceAtLeast(64)
+        val requestedHeight = (rawHeight * dimensionScale).roundToInt().coerceAtLeast(64)
 
         val tileKey = buildTileKey(
             pageIndex,
@@ -549,7 +557,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             "${(region.top * 1000f).roundToInt()}_" +
             "${(region.right * 1000f).roundToInt()}_" +
             "${(region.bottom * 1000f).roundToInt()}_" +
-            "${targetWidth}_$targetHeight_$theme"
+            "${targetWidth}_${targetHeight}_${theme}"
     }
 
     private fun requestZoomTileAsync(
@@ -882,7 +890,6 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         clearCache()
-        executor.shutdownNow()
         super.onDetachedFromWindow()
     }
 
