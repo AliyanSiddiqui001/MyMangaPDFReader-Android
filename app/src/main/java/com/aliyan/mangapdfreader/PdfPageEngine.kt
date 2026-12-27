@@ -305,6 +305,267 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Renders only the requested visible region of a PDF page.
+     *
+     * Embedded manga scans are extracted at their original resolution
+     * and resized using Lanczos-3.
+     *
+     * Vector and prose pages are rendered directly by MuPDF at a
+     * higher resolution, then downsampled using Lanczos-3.
+     */
+    fun renderPageRegionBitmap(
+        pageIndex: Int,
+        normalizedRegion: RectF,
+        targetPhysWidth: Int,
+        targetPhysHeight: Int,
+        proseTheme: String
+    ): Bitmap? {
+        synchronized(this) {
+            val d = doc ?: return null
+
+            if (pageIndex !in 0 until pageCount) {
+                return null
+            }
+
+            val region = RectF(
+                normalizedRegion.left.coerceIn(0f, 1f),
+                normalizedRegion.top.coerceIn(0f, 1f),
+                normalizedRegion.right.coerceIn(0f, 1f),
+                normalizedRegion.bottom.coerceIn(0f, 1f)
+            )
+
+            if (region.width() <= 0f || region.height() <= 0f) {
+                return null
+            }
+
+            val requestedW = targetPhysWidth.coerceIn(1, 4096)
+            val requestedH = targetPhysHeight.coerceIn(1, 4096)
+
+            // Bound output bitmap memory without reducing normal
+            // phone-screen resolutions.
+            val maxOutputPixels = 6_000_000.0
+
+            val outputScale = kotlin.math.sqrt(
+                maxOutputPixels /
+                    (requestedW.toDouble() * requestedH.toDouble())
+            ).coerceAtMost(1.0)
+
+            val targetW = (requestedW * outputScale)
+                .toInt()
+                .coerceAtLeast(1)
+
+            val targetH = (requestedH * outputScale)
+                .toInt()
+                .coerceAtLeast(1)
+
+            var page: com.artifex.mupdf.fitz.Page? = null
+            var embeddedBitmap: Bitmap? = null
+            var highResBitmap: Bitmap? = null
+            var drawDevice: AndroidDrawDevice? = null
+
+            try {
+                val loadedPage = d.loadPage(pageIndex)
+                page = loadedPage
+
+                // First preference: original embedded manga scan.
+                if (d is PDFDocument && loadedPage is PDFPage) {
+                    embeddedBitmap = extractUntouchedEmbeddedBitmap(
+                        d,
+                        loadedPage
+                    )
+                }
+
+                val tileBitmap: Bitmap
+
+                if (embeddedBitmap != null) {
+
+                    // ------------------------------------------------
+                    // ORIGINAL EMBEDDED IMAGE PATH
+                    // ------------------------------------------------
+
+                    val source = embeddedBitmap
+
+                    val srcLeft = (region.left * source.width)
+                        .toInt()
+                        .coerceIn(0, source.width - 1)
+
+                    val srcTop = (region.top * source.height)
+                        .toInt()
+                        .coerceIn(0, source.height - 1)
+
+                    val srcRight = (region.right * source.width)
+                        .toInt()
+                        .coerceIn(srcLeft + 1, source.width)
+
+                    val srcBottom = (region.bottom * source.height)
+                        .toInt()
+                        .coerceIn(srcTop + 1, source.height)
+
+                    val cropBitmap = Bitmap.createBitmap(
+                        source,
+                        srcLeft,
+                        srcTop,
+                        srcRight - srcLeft,
+                        srcBottom - srcTop
+                    )
+
+                    tileBitmap = try {
+                        LanczosResampler.resize(
+                            cropBitmap,
+                            targetW,
+                            targetH
+                        )
+                    } finally {
+                        if (
+                            cropBitmap !== source &&
+                            !cropBitmap.isRecycled
+                        ) {
+                            cropBitmap.recycle()
+                        }
+                    }
+
+                } else {
+
+                    // ------------------------------------------------
+                    // DIRECT MUPDF VECTOR RENDERING PATH
+                    // ------------------------------------------------
+
+                    val bounds = loadedPage.bounds
+
+                    val pageW = (bounds.x1 - bounds.x0)
+                        .coerceAtLeast(1f)
+
+                    val pageH = (bounds.y1 - bounds.y0)
+                        .coerceAtLeast(1f)
+
+                    val cropPdfLeft =
+                        bounds.x0 + pageW * region.left
+
+                    val cropPdfTop =
+                        bounds.y0 + pageH * region.top
+
+                    val cropPdfWidth =
+                        (pageW * region.width()).coerceAtLeast(1f)
+
+                    val cropPdfHeight =
+                        (pageH * region.height()).coerceAtLeast(1f)
+
+                    // Supersample the visible region, but keep
+                    // temporary bitmap memory bounded.
+                    val maxRenderPixels = 6_000_000.0
+
+                    val supersample = kotlin.math.sqrt(
+                        maxRenderPixels /
+                            (targetW.toDouble() * targetH.toDouble())
+                    ).coerceIn(1.0, 1.5)
+
+                    val renderW = (targetW * supersample)
+                        .toInt()
+                        .coerceAtLeast(targetW)
+
+                    val renderH = (targetH * supersample)
+                        .toInt()
+                        .coerceAtLeast(targetH)
+
+                    val highBitmap = Bitmap.createBitmap(
+                        renderW,
+                        renderH,
+                        Bitmap.Config.ARGB_8888
+                    )
+
+                    highResBitmap = highBitmap
+
+                    highBitmap.eraseColor(Color.WHITE)
+
+                    val scaleX = renderW / cropPdfWidth
+                    val scaleY = renderH / cropPdfHeight
+
+                    val ctm = Matrix(
+                        scaleX,
+                        0f,
+                        0f,
+                        scaleY,
+                        -cropPdfLeft * scaleX,
+                        -cropPdfTop * scaleY
+                    )
+
+                    val device = AndroidDrawDevice(
+                        highBitmap,
+                        0,
+                        0,
+                        0,
+                        0,
+                        renderW,
+                        renderH
+                    )
+
+                    drawDevice = device
+
+                    loadedPage.run(
+                        device,
+                        ctm,
+                        null
+                    )
+
+                    device.close()
+                    device.destroy()
+
+                    drawDevice = null
+
+                    tileBitmap = try {
+                        LanczosResampler.resize(
+                            highBitmap,
+                            targetW,
+                            targetH
+                        )
+                    } finally {
+                        highBitmap.recycle()
+                        highResBitmap = null
+                    }
+                }
+
+                // Apply prose themes only after high-quality
+                // region rendering has completed.
+                return if (proseTheme == "original") {
+                    tileBitmap
+                } else {
+                    applyProseTheme(tileBitmap, proseTheme)
+                }
+
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                return null
+
+            } finally {
+                try {
+                    drawDevice?.close()
+                } catch (_: Throwable) {
+                }
+
+                try {
+                    drawDevice?.destroy()
+                } catch (_: Throwable) {
+                }
+
+                try {
+                    page?.destroy()
+                } catch (_: Throwable) {
+                }
+
+                try {
+                    embeddedBitmap?.recycle()
+                } catch (_: Throwable) {
+                }
+
+                try {
+                    highResBitmap?.recycle()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     private fun applyProseTheme(bmp: Bitmap, theme: String): Bitmap {
         val w = bmp.width
         val h = bmp.height
