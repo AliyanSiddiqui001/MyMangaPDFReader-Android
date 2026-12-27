@@ -166,7 +166,6 @@ distX: Float,
 distY: Float
 ): Boolean {
 if (draggingHandle != 0) return true
-
 if (scaleDetector.isInProgress) return true
 
 if (mode != "prose" && scaleFactor <= 1.05f) {
@@ -447,14 +446,23 @@ canvas.drawBitmap(fallbackBitmap, null, dest, previewPaint)
 canvas.drawRect(dest, slotPaint)
 }
 
+// Full-page rendering is only needed at normal zoom.
+// At higher zoom levels, visible zoom tiles provide the detailed image.
+if (scaleFactor <= 1.05f) {
 requestBitmapAsync(pageIndex, exactPhysW, theme, targetKey)
+}
 }
 
 if (scaleFactor > 1.05f && crispPassReady) {
 drawVisibleZoomTile(canvas, pageIndex, dest, theme)
 }
 
-if (mode != "prose" && pageIndex == currentPage) {
+// Do not fill the rendering queue with adjacent pages while zoomed.
+if (
+mode != "prose" &&
+pageIndex == currentPage &&
+scaleFactor <= 1.05f
+) {
 prefetchAdjacentPages(theme)
 }
 }
@@ -620,6 +628,8 @@ invalidate()
 }
 
 private fun prefetchAdjacentPages(theme: String) {
+if (scaleFactor > 1.05f) return
+
 val eng = engine ?: return
 val total = eng.pageCount
 val neighbors = listOf(currentPage + 1, currentPage - 1)
@@ -651,26 +661,42 @@ requestedWidth: Int,
 theme: String,
 key: String
 ) {
+if (scaleFactor > 1.05f) return
 if (!pendingKeys.add(key)) return
 
 val eng = engine ?: run {
 pendingKeys.remove(key)
 return
 }
+
 val requestGeneration = cacheGeneration
+val requestTileGeneration = tileRequestGeneration.get()
 
 executor.execute {
-val bitmap = try {
+val bitmap = if (
+requestGeneration != cacheGeneration ||
+requestTileGeneration != tileRequestGeneration.get()
+) {
+null
+} else {
+try {
 eng.renderPageBitmap(pageIndex, requestedWidth, theme)
 } catch (_: Exception) {
 null
+}
 }
 
 post {
 pendingKeys.remove(key)
 
-if (requestGeneration != cacheGeneration) {
-if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+if (
+requestGeneration != cacheGeneration ||
+requestTileGeneration != tileRequestGeneration.get()
+) {
+if (bitmap != null && !bitmap.isRecycled) {
+bitmap.recycle()
+}
+invalidate()
 return@post
 }
 
