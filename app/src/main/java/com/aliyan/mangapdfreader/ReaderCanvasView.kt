@@ -159,34 +159,35 @@ class ReaderCanvasView @JvmOverloads constructor(
                 return true
             }
 
-            override fun onScroll(
-                e1: MotionEvent?,
-                e2: MotionEvent,
-                distX: Float,
-                distY: Float
-            ): Boolean {
-                if (draggingHandle != 0) return true
 
-                if (mode != "prose" && scaleFactor <= 1.05f) {
-                    return true
-                }
+override fun onScroll(
+e1: MotionEvent?,
+e2: MotionEvent,
+distX: Float,
+distY: Float
+): Boolean {
+if (draggingHandle != 0) return true
 
-                panX -= distX
-                panY -= distY
-                clampPan()
+if (scaleDetector.isInProgress) return true
 
-                if (mode == "prose") {
-                    updateCurrentProsePageFromScroll()
-                }
+if (mode != "prose" && scaleFactor <= 1.05f) {
+return true
+}
 
-                if (scaleFactor > 1.05f) {
-                    crispPassReady = false
-                    scheduleCrispLanczosPass()
-                }
+panX -= distX
+panY -= distY
 
-                invalidate()
-                return true
-            }
+clampPan()
+
+if (scaleFactor > 1.05f) {
+crispPassReady = false
+scheduleCrispLanczosPass()
+}
+
+invalidate()
+return true
+}
+
 
             override fun onFling(
                 e1: MotionEvent?,
@@ -979,8 +980,22 @@ class ReaderCanvasView @JvmOverloads constructor(
             }
         }
 
-        scaleDetector.onTouchEvent(event)
-        gestureDetector.onTouchEvent(event)
-        return true
+
+scaleDetector.onTouchEvent(event)
+gestureDetector.onTouchEvent(event)
+
+if (
+mode == "prose" &&
+(
+event.actionMasked == MotionEvent.ACTION_UP ||
+event.actionMasked == MotionEvent.ACTION_CANCEL
+)
+) {
+updateCurrentProsePageFromScroll()
+invalidate()
+}
+
+return true
+
     }
 }
