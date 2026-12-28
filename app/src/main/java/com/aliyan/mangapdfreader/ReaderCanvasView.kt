@@ -114,17 +114,19 @@ class ReaderCanvasView @JvmOverloads constructor(
             }
             if (!isZoomed250 && scaleFactor < 1.35f) {
                 val target = 2.85f
+                val sceneTapX = (e.x - panX) / scaleFactor
+                val sceneTapY = (e.y - panY) / scaleFactor
                 val ratio = target / scaleFactor
                 scaleFactor = target
 
-                // Lock horizontally to the exact middle of the picture regardless of tap X
-                val pageCenterX = if (mode != "prose" && singlePageRect.width() > 0f) {
-                    singlePageRect.centerX()
+                if (mode == "prose") {
+                    panX = e.x - sceneTapX * scaleFactor
+                    panY = e.y - sceneTapY * scaleFactor
                 } else {
-                    width / 2f
+                    val pageCenterX = if (singlePageRect.width() > 0f) singlePageRect.centerX() else width / 2f
+                    panX = (width / 2f) - pageCenterX * scaleFactor
+                    panY = e.y - (e.y - panY) * ratio
                 }
-                panX = (width / 2f) - pageCenterX * scaleFactor
-                panY = e.y - (e.y - panY) * ratio
                 isZoomed250 = true
             } else {
                 resetZoomAndPan()
@@ -277,13 +279,15 @@ class ReaderCanvasView @JvmOverloads constructor(
         } else {
             proseSlots.clear()
             val slotW = width * 0.94f
-            val left = (width - slotW) / 2f
             var y = 16f
             val gap = 28f
             for (i in 0 until total) {
                 val aspect = eng.getPageAspectRatio(i)
-                val slotH = slotW / aspect
-                proseSlots.add(RectF(left, y, left + slotW, y + slotH))
+                val fitHeightSlotW = (height * 0.94f * aspect).coerceAtMost(slotW)
+                val pageSlotW = fitHeightSlotW.coerceAtLeast(64f)
+                val pageLeft = (width - pageSlotW) / 2f
+                val slotH = pageSlotW / aspect
+                proseSlots.add(RectF(pageLeft, y, pageLeft + pageSlotW, y + slotH))
                 y += slotH + gap
             }
             proseTotalHeight = y
@@ -617,7 +621,11 @@ class ReaderCanvasView @JvmOverloads constructor(
         crispPanX = 0f
         crispPanY = 0f
         panX = 0f
-        panY = 0f
+        panY = if (mode == "prose" && currentPage in proseSlots.indices) {
+            -proseSlots[currentPage].top
+        } else {
+            0f
+        }
         isZoomed250 = false
     }
 
