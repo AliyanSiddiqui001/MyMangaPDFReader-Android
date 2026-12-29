@@ -132,34 +132,65 @@ class PdfPageEngine(private val context: Context) {
     private fun findSingleImageRef(resources: PDFObject?, depth: Int = 0): PDFObject? {
         if (resources == null || depth > 3) return null
         val xObjects = resources.get("XObject") ?: return null
-        if (!xObjects.isDictionary) return null
+        if (!xObjects.isDictionary) {
+            xObjects.destroy()
+            return null
+        }
 
         var image: PDFObject? = null
         var imageCount = 0
-        for (index in 0 until xObjects.size()) {
-            val resource = xObjects.get(index) ?: continue
-            when (resource.get("Subtype")?.asName()) {
-                "Image" -> {
-                    imageCount++
-                    image = resource
-                }
-                "Form" -> {
-                    val nested = findSingleImageRef(resource.get("Resources"), depth + 1)
-                    if (nested != null) {
-                        imageCount++
-                        image = nested
+        try {
+            for (key in xObjects) {
+                var resource: PDFObject? = null
+                var subtype: PDFObject? = null
+                var nestedResources: PDFObject? = null
+                var imageFromResource: PDFObject? = null
+                try {
+                    resource = xObjects.get(key.asName())
+                    subtype = resource?.get("Subtype")
+                    when (subtype?.asName()) {
+                        "Image" -> imageFromResource = resource.also { resource = null }
+                        "Form" -> {
+                            nestedResources = resource?.get("Resources")
+                            imageFromResource = findSingleImageRef(nestedResources, depth + 1)
+                        }
                     }
+                } finally {
+                    try { subtype?.destroy() } catch (_: Throwable) {}
+                    try { nestedResources?.destroy() } catch (_: Throwable) {}
+                    try { resource?.destroy() } catch (_: Throwable) {}
+                    try { key.destroy() } catch (_: Throwable) {}
+                }
+
+                if (imageFromResource != null) {
+                    imageCount++
+                    if (image != null) {
+                        try { image.destroy() } catch (_: Throwable) {}
+                        image = null
+                        try { imageFromResource.destroy() } catch (_: Throwable) {}
+                        ReaderDiagnostics.record(
+                            "Embedded-image search found multiple image objects depth=$depth"
+                        )
+                        return null
+                    }
+                    image = imageFromResource
                 }
             }
-            if (imageCount > 1) return null
+            if (imageCount == 0) {
+                ReaderDiagnostics.record(
+                    "Embedded-image search found no image objects depth=$depth"
+                )
+            }
+            return image.also { image = null }
+        } finally {
+            try { image?.destroy() } catch (_: Throwable) {}
+            try { xObjects.destroy() } catch (_: Throwable) {}
         }
-        return image.takeIf { imageCount == 1 }
     }
 
     private fun extractSinglePageImage(
         pageIndex: Int,
-        expectedAspect: Float,
-        requirePageAspectMatch: Boolean
+        expectedAspect: Float
     ): Bitmap? {
         val pdfDoc = doc as? PDFDocument ?: return null
         var page: PDFPage? = null
@@ -169,14 +200,34 @@ class PdfPageEngine(private val context: Context) {
         return try {
             val loadedPage = pdfDoc.loadPage(pageIndex) as? PDFPage ?: return null
             page = loadedPage
-            val resources = loadedPage.getObject()?.get("Resources") ?: return null
-            val imageRef = findSingleImageRef(resources) ?: run {
+            val pageObject = loadedPage.getObject() ?: return null
+            val resources = try {
+                pageObject.getInheritable("Resources")
+            } finally {
+                pageObject.destroy()
+            }
+            if (resources == null) {
+                ReaderDiagnostics.record(
+                    "Embedded-image fallback found no page resources page=$pageIndex"
+                )
+                return null
+            }
+            val imageRef = try {
+                findSingleImageRef(resources)
+            } finally {
+                resources.destroy()
+            }
+            if (imageRef == null) {
                 ReaderDiagnostics.record(
                     "Embedded-image fallback found no unique image page=$pageIndex"
                 )
                 return null
             }
-            val loadedImage = pdfDoc.loadImage(imageRef)
+            val loadedImage = try {
+                pdfDoc.loadImage(imageRef)
+            } finally {
+                imageRef.destroy()
+            }
             image = loadedImage
             val loadedPixmap = loadedImage.toPixmap()
             pixmap = loadedPixmap
@@ -201,7 +252,6 @@ class PdfPageEngine(private val context: Context) {
                     "Embedded-image fallback aspect differs page=$pageIndex " +
                         "imageAspect=$imageAspect pageAspect=$expectedAspect"
                 )
-                if (requirePageAspectMatch) return null
             }
 
             val samples = loadedPixmap.samples
@@ -300,8 +350,7 @@ class PdfPageEngine(private val context: Context) {
         if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
             val embedded = extractSinglePageImage(
                 pageIndex,
-                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f),
-                requirePageAspectMatch = true
+                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
             )
             if (embedded != null && isEmbeddedSourceFullPage(pageIndex, embedded)) {
                 rejectedEmbeddedSourcePages.remove(pageIndex)
@@ -521,8 +570,7 @@ class PdfPageEngine(private val context: Context) {
                         val embeddedImage =
                             extractSinglePageImage(
                                 pageIndex,
-                                aspect,
-                                requirePageAspectMatch = false
+                                aspect
                             )
                         if (embeddedImage != null) {
                             val extractedResult = try {
