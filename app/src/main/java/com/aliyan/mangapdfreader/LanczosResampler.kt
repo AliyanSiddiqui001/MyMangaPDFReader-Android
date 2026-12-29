@@ -119,17 +119,15 @@ object LanczosResampler {
             return src.copy(Bitmap.Config.ARGB_8888, false)
         }
 
-        val srcPixels = IntArray(Math.multiplyExact(srcW, srcH))
-        src.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-
         // Pass 1: Horizontal Lanczos-3
         val hTable = buildTapTable(srcW, targetW)
         val tempPixels = IntArray(Math.multiplyExact(targetW, srcH))
         val hMaxTaps = hTable.maxTaps
 
         runParallelRows(srcH) { startY, endY ->
+            val sourceRow = IntArray(srcW)
             for (y in startY until endY) {
-                val srcRow = y * srcW
+                src.getPixels(sourceRow, 0, srcW, 0, y, srcW, 1)
                 val dstRow = y * targetW
                 for (x in 0 until targetW) {
                     val start = hTable.starts[x]
@@ -155,7 +153,7 @@ object LanczosResampler {
                     var maxG = 0f
                     var maxB = 0f
                     for (sampleX in rangeStart..rangeEnd) {
-                        val px = srcPixels[srcRow + sampleX]
+                        val px = sourceRow[sampleX]
                         val a = (px ushr 24) and 0xFF
                         val alpha = a / 255f
                         val r = ((px ushr 16) and 0xFF) * alpha
@@ -178,7 +176,7 @@ object LanczosResampler {
 
                     for (t in 0 until count) {
                         val w = hTable.weights[wBase + t]
-                        val px = srcPixels[srcRow + start + t]
+                        val px = sourceRow[start + t]
                         val alpha = (px ushr 24) and 0xFF
                         val alphaScale = alpha / 255f
                         aSum += alpha * w

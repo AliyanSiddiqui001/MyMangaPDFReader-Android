@@ -24,6 +24,7 @@ class PdfPageEngine(private val context: Context) {
 
     private companion object {
         const val MAX_MASTER_PIXELS = 6_000_000f
+        private const val MAX_EMBEDDED_IMAGE_PIXELS = 19_000_000L
         private const val EMBEDDED_SOURCE_CHECK_MAX_DIMENSION = 192
     }
 
@@ -190,7 +191,8 @@ class PdfPageEngine(private val context: Context) {
 
     private fun extractSinglePageImage(
         pageIndex: Int,
-        expectedAspect: Float
+        expectedAspect: Float,
+        allowBlankImage: Boolean = false
     ): Bitmap? {
         val pdfDoc = doc as? PDFDocument ?: return null
         var page: PDFPage? = null
@@ -237,7 +239,7 @@ class PdfPageEngine(private val context: Context) {
             val components = loadedPixmap.numberOfComponents
             val hasAlpha = loadedPixmap.alpha
             if (width < 100 || height < 100 ||
-                width.toLong() * height > MAX_MASTER_PIXELS.toLong()
+                width.toLong() * height > MAX_EMBEDDED_IMAGE_PIXELS
             ) {
                 ReaderDiagnostics.record(
                     "Embedded-image fallback rejected dimensions page=$pageIndex " +
@@ -304,7 +306,7 @@ class PdfPageEngine(private val context: Context) {
                 bitmap.setPixels(pixels, 0, width, 0, y, width, 1)
             }
 
-            if (!hasVisibleContent(bitmap)) {
+            if (!allowBlankImage && !hasVisibleContent(bitmap)) {
                 bitmap.recycle()
                 output = null
                 return null
@@ -350,7 +352,8 @@ class PdfPageEngine(private val context: Context) {
         if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
             val embedded = extractSinglePageImage(
                 pageIndex,
-                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
+                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f),
+                allowBlankImage = true
             )
             if (embedded != null && isEmbeddedSourceFullPage(pageIndex, embedded)) {
                 rejectedEmbeddedSourcePages.remove(pageIndex)
