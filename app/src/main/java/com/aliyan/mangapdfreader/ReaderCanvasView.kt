@@ -221,6 +221,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         if (mode == newMode) return
         removeCallbacks(adjacentPrefetchRunnable)
         mode = newMode
+        clearCache()
         layoutRequestId++
         layoutTask?.cancel(false)
         clearSelection()
@@ -426,7 +427,9 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
         val basePhysW = dest.width().toInt().coerceIn(64, 3600)
-        val targetKey = "${renderGeneration}_${pageIndex}_${basePhysW}_$theme"
+        val preferEmbeddedImage = mode != "prose"
+        val rendererKey = if (preferEmbeddedImage) "image" else "pdf"
+        val targetKey = "${renderGeneration}_${pageIndex}_${basePhysW}_${theme}_$rendererKey"
         val baseBmp = bmpCache[targetKey]
 
         if (baseBmp != null && !baseBmp.isRecycled) {
@@ -435,7 +438,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         } else {
             val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
                 k.startsWith("${renderGeneration}_${pageIndex}_") &&
-                    k.endsWith("_$theme") && !v.isRecycled
+                    k.endsWith("_${theme}_$rendererKey") && !v.isRecycled
             }?.value
 
             if (fallbackBmp != null) {
@@ -445,7 +448,7 @@ class ReaderCanvasView @JvmOverloads constructor(
                 recordDrawState(pageIndex, "placeholder", null)
                 canvas.drawRect(dest, slotPaint)
             }
-            requestBitmapAsync(pageIndex, basePhysW, theme, targetKey)
+            requestBitmapAsync(pageIndex, basePhysW, theme, targetKey, preferEmbeddedImage)
         }
         drawCrispVisibleRegion(canvas, pageIndex, dest, theme)
         if (baseBmp != null && mode != "prose" && pageIndex == currentPage) {
@@ -490,6 +493,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val targetHeight = ceil(visible.height() * scaleFactor).toInt().coerceAtLeast(1)
         val regionKey = listOf(
             "region", renderGeneration, regionGeneration, pageIndex, theme,
+            if (mode != "prose") "image" else "pdf",
             java.lang.Float.floatToIntBits(normalized.left),
             java.lang.Float.floatToIntBits(normalized.top),
             java.lang.Float.floatToIntBits(normalized.right),
@@ -515,7 +519,8 @@ class ReaderCanvasView @JvmOverloads constructor(
                 targetWidth,
                 targetHeight,
                 theme,
-                regionKey
+                regionKey,
+                mode != "prose"
             )
         }
     }
@@ -543,14 +548,17 @@ class ReaderCanvasView @JvmOverloads constructor(
         targetWidth: Int,
         targetHeight: Int,
         theme: String,
-        key: String
+        key: String,
+        preferEmbeddedImage: Boolean
     ) {
         val region = RectF(normalizedRegion)
         queueBitmapRequest(
             key,
             "region page=$pageIndex bounds=$region target=${targetWidth}x$targetHeight theme=$theme"
         ) { eng ->
-            eng.renderPageRegionBitmap(pageIndex, region, targetWidth, targetHeight, theme)
+            eng.renderPageRegionBitmap(
+                pageIndex, region, targetWidth, targetHeight, theme, preferEmbeddedImage
+            )
         }
     }
 
@@ -566,17 +574,24 @@ class ReaderCanvasView @JvmOverloads constructor(
                 val vh = height * 0.98f
                 val fitW = if (vw / vh < aspect) vw else vh * aspect
                 val physW = fitW.toInt().coerceIn(64, 3600)
-                val key = "${renderGeneration}_${adj}_${physW}_$theme"
+                val rendererKey = if (mode != "prose") "image" else "pdf"
+                val key = "${renderGeneration}_${adj}_${physW}_${theme}_$rendererKey"
                 if (!bmpCache.containsKey(key) && !pendingKeys.contains(key)) {
-                    requestBitmapAsync(adj, physW, theme, key)
+                    requestBitmapAsync(adj, physW, theme, key, mode != "prose")
                 }
             }
         }
     }
 
-    private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
+    private fun requestBitmapAsync(
+        pageIndex: Int,
+        reqW: Int,
+        theme: String,
+        key: String,
+        preferEmbeddedImage: Boolean
+    ) {
         queueBitmapRequest(key, "page page=$pageIndex targetWidth=$reqW theme=$theme") { eng ->
-            eng.renderPageBitmap(pageIndex, reqW, theme)
+            eng.renderPageBitmap(pageIndex, reqW, theme, preferEmbeddedImage)
         }
     }
 

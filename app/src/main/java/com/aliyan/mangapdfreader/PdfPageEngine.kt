@@ -35,6 +35,7 @@ class PdfPageEngine(private val context: Context) {
     private var cachedMasterPage = -1
     private var cachedMasterRequestWidth = 0
     private var cachedMasterBmp: Bitmap? = null
+    private var cachedMasterIsEmbeddedImage = false
 
     @Volatile
     var pageCount: Int = 0
@@ -153,17 +154,32 @@ class PdfPageEngine(private val context: Context) {
         return image.takeIf { imageCount == 1 }
     }
 
-    private fun extractSingleOpaquePageImageFallback(
+    private fun extractSinglePageImage(
         pageIndex: Int,
-        expectedAspect: Float
+        expectedAspect: Float,
+        requirePageAspectMatch: Boolean
     ): Bitmap? {
         val pdfDoc = doc as? PDFDocument ?: return null
         var page: PDFPage? = null
         var image: com.artifex.mupdf.fitz.Image? = null
         var pixmap: com.artifex.mupdf.fitz.Pixmap? = null
+        var structuredText: com.artifex.mupdf.fitz.StructuredText? = null
+        var output: Bitmap? = null
         return try {
             val loadedPage = pdfDoc.loadPage(pageIndex) as? PDFPage ?: return null
             page = loadedPage
+            if (requirePageAspectMatch) {
+                structuredText = loadedPage.toStructuredText()
+                val hasSelectableText = structuredText?.blocks?.any { block ->
+                    block.lines.any { line -> line.chars.isNotEmpty() }
+                } == true
+                if (hasSelectableText) {
+                    ReaderDiagnostics.record(
+                        "Embedded source rejected selectable text page=$pageIndex"
+                    )
+                    return null
+                }
+            }
             val resources = loadedPage.getObject()?.get("Resources") ?: return null
             val imageRef = findSingleImageRef(resources) ?: run {
                 ReaderDiagnostics.record(
@@ -191,11 +207,12 @@ class PdfPageEngine(private val context: Context) {
             }
 
             val imageAspect = width.toFloat() / height
-            if (kotlin.math.abs(imageAspect - expectedAspect) > expectedAspect * 0.01f) {
+            if (kotlin.math.abs(imageAspect - expectedAspect) > expectedAspect * 0.002f) {
                 ReaderDiagnostics.record(
                     "Embedded-image fallback aspect differs page=$pageIndex " +
                         "imageAspect=$imageAspect pageAspect=$expectedAspect"
                 )
+                if (requirePageAspectMatch) return null
             }
 
             val samples = loadedPixmap.samples
@@ -211,10 +228,11 @@ class PdfPageEngine(private val context: Context) {
                 )
                 return null
             }
-            val pixels = IntArray(Math.multiplyExact(width, height))
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            output = bitmap
+            val pixels = IntArray(width)
             for (y in 0 until height) {
                 val srcRow = y * stride
-                val dstRow = y * width
                 for (x in 0 until width) {
                     val offset = srcRow + x * components
                     val red: Int
@@ -241,45 +259,80 @@ class PdfPageEngine(private val context: Context) {
                     val outRed = (red * alpha + 255 * (255 - alpha) + 127) / 255
                     val outGreen = (green * alpha + 255 * (255 - alpha) + 127) / 255
                     val outBlue = (blue * alpha + 255 * (255 - alpha) + 127) / 255
-                    pixels[dstRow + x] =
+                    pixels[x] =
                         (0xFF shl 24) or (outRed shl 16) or (outGreen shl 8) or outBlue
                 }
+                bitmap.setPixels(pixels, 0, width, 0, y, width, 1)
             }
 
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
             if (!hasVisibleContent(bitmap)) {
                 bitmap.recycle()
+                output = null
                 return null
             }
             ReaderDiagnostics.record(
                 "Embedded-image fallback recovered page=$pageIndex " +
                     ReaderDiagnostics.bitmapSummary(bitmap)
             )
+            output = null
             bitmap
         } catch (t: Throwable) {
             ReaderDiagnostics.exception("Embedded-image fallback page=$pageIndex", t)
+            try { output?.recycle() } catch (_: Throwable) {}
             null
         } finally {
             try { pixmap?.destroy() } catch (_: Throwable) {}
             try { image?.destroy() } catch (_: Throwable) {}
+            try { structuredText?.destroy() } catch (_: Throwable) {}
             try { page?.destroy() } catch (_: Throwable) {}
         }
     }
 
-    private fun getOrBuildMasterBitmap(pageIndex: Int, targetPhysWidth: Int): Bitmap? {
+    private fun getOrBuildMasterBitmap(
+        pageIndex: Int,
+        targetPhysWidth: Int,
+        preferEmbeddedImage: Boolean,
+        allowPdfRenderFallback: Boolean = true
+    ): Bitmap? {
         val d = doc ?: return null
         val desiredMasterW = (targetPhysWidth * 1.5f).toInt().coerceIn(600, 3800)
 
         val existing = cachedMasterBmp
         if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled &&
-            cachedMasterRequestWidth >= desiredMasterW
+            (if (preferEmbeddedImage) cachedMasterIsEmbeddedImage
+            else !cachedMasterIsEmbeddedImage && cachedMasterRequestWidth >= desiredMasterW)
         ) {
             ReaderDiagnostics.record(
                 "Master cache hit page=$pageIndex size=${existing.width}x${existing.height} " +
                     "requestedWidth=$desiredMasterW"
             )
             return existing
+        }
+
+        if (preferEmbeddedImage) {
+            val embedded = extractSinglePageImage(
+                pageIndex,
+                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f),
+                requirePageAspectMatch = true
+            )
+            if (embedded != null) {
+                if (existing != null && existing !== embedded && !existing.isRecycled) {
+                    existing.recycle()
+                }
+                cachedMasterPage = pageIndex
+                cachedMasterRequestWidth = embedded.width
+                cachedMasterBmp = embedded
+                cachedMasterIsEmbeddedImage = true
+                ReaderDiagnostics.record(
+                    "Embedded source selected page=$pageIndex bitmap=" +
+                        ReaderDiagnostics.bitmapSummary(embedded)
+                )
+                return embedded
+            }
+            ReaderDiagnostics.record(
+                "Embedded source unavailable page=$pageIndex"
+            )
+            if (!allowPdfRenderFallback) return null
         }
 
         val startedAt = System.nanoTime()
@@ -325,6 +378,7 @@ class PdfPageEngine(private val context: Context) {
             cachedMasterPage = pageIndex
             cachedMasterRequestWidth = desiredMasterW
             cachedMasterBmp = validMaster
+            cachedMasterIsEmbeddedImage = false
             ReaderDiagnostics.record(
                 "Master render complete page=$pageIndex bitmap=" +
                     "${ReaderDiagnostics.bitmapSummary(validMaster)} " +
@@ -346,7 +400,8 @@ class PdfPageEngine(private val context: Context) {
     fun renderPageBitmap(
         pageIndex: Int,
         targetPhysWidth: Int,
-        proseTheme: String
+        proseTheme: String,
+        preferEmbeddedImage: Boolean = false
     ): Bitmap? {
         synchronized(this) {
             if (doc == null || pageIndex !in 0 until pageCount) {
@@ -364,7 +419,7 @@ class PdfPageEngine(private val context: Context) {
                     w = (h * aspect).toInt().coerceAtLeast(64)
                 }
 
-                val master = getOrBuildMasterBitmap(pageIndex, w) ?: run {
+                val master = getOrBuildMasterBitmap(pageIndex, w, preferEmbeddedImage) ?: run {
                     ReaderDiagnostics.record("Page render has no master page=$pageIndex")
                     return null
                 }
@@ -397,7 +452,11 @@ class PdfPageEngine(private val context: Context) {
                         )
                         directRender?.recycle()
                         val embeddedImage =
-                            extractSingleOpaquePageImageFallback(pageIndex, aspect)
+                            extractSinglePageImage(
+                                pageIndex,
+                                aspect,
+                                requirePageAspectMatch = false
+                            )
                         if (embeddedImage != null) {
                             val extractedResult = try {
                                 LanczosResampler.resize(embeddedImage, w, h)
@@ -466,7 +525,8 @@ class PdfPageEngine(private val context: Context) {
         normalizedRegion: RectF,
         targetWidth: Int,
         targetHeight: Int,
-        proseTheme: String
+        proseTheme: String,
+        preferEmbeddedImage: Boolean = false
     ): Bitmap? {
         synchronized(this) {
             val d = doc ?: return null
@@ -485,6 +545,40 @@ class PdfPageEngine(private val context: Context) {
                     !normalizedRegion.right.isFinite() || !normalizedRegion.bottom.isFinite() ||
                     targetWidth <= 0 || targetHeight <= 0
                 ) return null
+                if (preferEmbeddedImage) {
+                    val source = getOrBuildMasterBitmap(
+                        pageIndex, targetWidth, true, allowPdfRenderFallback = false
+                    )
+                    if (source != null && cachedMasterIsEmbeddedImage &&
+                        cachedMasterPage == pageIndex
+                    ) {
+                        val left = (normalizedRegion.left.coerceIn(0f, 1f) * source.width)
+                            .toInt().coerceIn(0, source.width - 1)
+                        val top = (normalizedRegion.top.coerceIn(0f, 1f) * source.height)
+                            .toInt().coerceIn(0, source.height - 1)
+                        val right = (normalizedRegion.right.coerceIn(0f, 1f) * source.width)
+                            .toInt().coerceIn(left + 1, source.width)
+                        val bottom = (normalizedRegion.bottom.coerceIn(0f, 1f) * source.height)
+                            .toInt().coerceIn(top + 1, source.height)
+                        val sourceCrop = Bitmap.createBitmap(
+                            source, left, top, right - left, bottom - top
+                        )
+                        val sourceResult = try {
+                            LanczosResampler.resize(sourceCrop, targetWidth, targetHeight)
+                        } finally {
+                            sourceCrop.recycle()
+                        }
+                        ReaderDiagnostics.record(
+                            "Embedded region complete page=$pageIndex source=${source.width}x${source.height} " +
+                                "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
+                        )
+                        return if (proseTheme == "original") sourceResult
+                        else applyProseTheme(sourceResult, proseTheme)
+                    }
+                    ReaderDiagnostics.record(
+                        "Embedded region unavailable page=$pageIndex; using MuPDF region render"
+                    )
+                }
                 val loadedPage = d.loadPage(pageIndex)
                 page = loadedPage
                 val bounds = loadedPage.bounds
@@ -671,6 +765,7 @@ class PdfPageEngine(private val context: Context) {
         cachedMasterBmp = null
         cachedMasterPage = -1
         cachedMasterRequestWidth = 0
+        cachedMasterIsEmbeddedImage = false
         if (master != null && !master.isRecycled) {
             master.recycle()
         }
