@@ -411,9 +411,6 @@ class PdfPageEngine(private val context: Context) {
             papR = 18f; papG = 18f; papB = 18f
         }
 
-        private fun elapsedMs(startedAt: Long): Long =
-            (System.nanoTime() - startedAt) / 1_000_000L
-
         for (i in pixels.indices) {
             val px = pixels[i]
             val r = (px ushr 16) and 0xFF
@@ -429,6 +426,9 @@ class PdfPageEngine(private val context: Context) {
         bmp.setPixels(pixels, 0, w, 0, 0, w, h)
         return bmp
     }
+
+    private fun elapsedMs(startedAt: Long): Long =
+        (System.nanoTime() - startedAt) / 1_000_000L
 
     fun getNormalizedWords(pageIndex: Int): List<WordBox> {
         synchronized(this) {
