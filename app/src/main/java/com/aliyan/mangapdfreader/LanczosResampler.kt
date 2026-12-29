@@ -3,6 +3,7 @@ package com.aliyan.mangapdfreader
 import android.graphics.Bitmap
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -26,6 +27,10 @@ object LanczosResampler {
         return value.coerceIn(minimum.toFloat(), maximum.toFloat())
     }
 
+    private inline fun clampToRange(value: Float, minimum: Float, maximum: Float): Float {
+        return value.coerceIn(minimum, maximum)
+    }
+
     private class TapTable(
         val dstSize: Int,
         val starts: IntArray,
@@ -42,7 +47,7 @@ object LanczosResampler {
 
         val starts = IntArray(dstSize)
         val counts = IntArray(dstSize)
-        val weights = FloatArray(dstSize * maxTaps)
+        val weights = FloatArray(Math.multiplyExact(dstSize, maxTaps))
 
         for (dst in 0 until dstSize) {
             val center = (dst + 0.5) / scale - 0.5
@@ -93,7 +98,13 @@ object LanczosResampler {
             tasks.add(Callable { block(s, e) })
             row = e
         }
-        pool.invokeAll(tasks)
+        val futures: List<Future<Unit>> = pool.invokeAll(tasks)
+        try {
+            futures.forEach { it.get() }
+        } catch (failure: Throwable) {
+            futures.forEach { it.cancel(true) }
+            throw failure
+        }
     }
 
     fun resize(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
@@ -108,12 +119,12 @@ object LanczosResampler {
             return src.copy(Bitmap.Config.ARGB_8888, false)
         }
 
-        val srcPixels = IntArray(srcW * srcH)
+        val srcPixels = IntArray(Math.multiplyExact(srcW, srcH))
         src.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
 
         // Pass 1: Horizontal Lanczos-3
         val hTable = buildTapTable(srcW, targetW)
-        val tempPixels = IntArray(targetW * srcH)
+        val tempPixels = IntArray(Math.multiplyExact(targetW, srcH))
         val hMaxTaps = hTable.maxTaps
 
         runParallelRows(srcH) { startY, endY ->
@@ -136,19 +147,20 @@ object LanczosResampler {
                         ceil(center + footprintRadius + 0.5).toInt() - 1
                     ).coerceIn(0, srcW - 1)
                     var minA = 255
-                    var minR = 255
-                    var minG = 255
-                    var minB = 255
+                    var minR = 255f
+                    var minG = 255f
+                    var minB = 255f
                     var maxA = 0
-                    var maxR = 0
-                    var maxG = 0
-                    var maxB = 0
+                    var maxR = 0f
+                    var maxG = 0f
+                    var maxB = 0f
                     for (sampleX in rangeStart..rangeEnd) {
                         val px = srcPixels[srcRow + sampleX]
                         val a = (px ushr 24) and 0xFF
-                        val r = (px ushr 16) and 0xFF
-                        val g = (px ushr 8) and 0xFF
-                        val b = px and 0xFF
+                        val alpha = a / 255f
+                        val r = ((px ushr 16) and 0xFF) * alpha
+                        val g = ((px ushr 8) and 0xFF) * alpha
+                        val b = (px and 0xFF) * alpha
                         minA = minOf(minA, a)
                         minR = minOf(minR, r)
                         minG = minOf(minG, g)
@@ -167,16 +179,19 @@ object LanczosResampler {
                     for (t in 0 until count) {
                         val w = hTable.weights[wBase + t]
                         val px = srcPixels[srcRow + start + t]
-                        aSum += ((px ushr 24) and 0xFF) * w
-                        rSum += ((px ushr 16) and 0xFF) * w
-                        gSum += ((px ushr 8) and 0xFF) * w
-                        bSum += (px and 0xFF) * w
+                        val alpha = (px ushr 24) and 0xFF
+                        val alphaScale = alpha / 255f
+                        aSum += alpha * w
+                        rSum += ((px ushr 16) and 0xFF) * alphaScale * w
+                        gSum += ((px ushr 8) and 0xFF) * alphaScale * w
+                        bSum += (px and 0xFF) * alphaScale * w
                     }
 
                     val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
-                    val r = (clampToRange(rSum, minR, maxR) + 0.5f).toInt()
-                    val g = (clampToRange(gSum, minG, maxG) + 0.5f).toInt()
-                    val b = (clampToRange(bSum, minB, maxB) + 0.5f).toInt()
+                    val alpha = a / 255f
+                    val r = unpremultiply(clampToRange(rSum, minR, maxR), alpha)
+                    val g = unpremultiply(clampToRange(gSum, minG, maxG), alpha)
+                    val b = unpremultiply(clampToRange(bSum, minB, maxB), alpha)
                     tempPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
@@ -184,7 +199,7 @@ object LanczosResampler {
 
         // Pass 2: Vertical Lanczos-3
         val vTable = buildTapTable(srcH, targetH)
-        val dstPixels = IntArray(targetW * targetH)
+        val dstPixels = IntArray(Math.multiplyExact(targetW, targetH))
         val vMaxTaps = vTable.maxTaps
 
         runParallelRows(targetH) { startY, endY ->
@@ -206,19 +221,20 @@ object LanczosResampler {
 
                 for (x in 0 until targetW) {
                     var minA = 255
-                    var minR = 255
-                    var minG = 255
-                    var minB = 255
+                    var minR = 255f
+                    var minG = 255f
+                    var minB = 255f
                     var maxA = 0
-                    var maxR = 0
-                    var maxG = 0
-                    var maxB = 0
+                    var maxR = 0f
+                    var maxG = 0f
+                    var maxB = 0f
                     for (sampleY in rangeStart..rangeEnd) {
                         val px = tempPixels[sampleY * targetW + x]
                         val a = (px ushr 24) and 0xFF
-                        val r = (px ushr 16) and 0xFF
-                        val g = (px ushr 8) and 0xFF
-                        val b = px and 0xFF
+                        val alpha = a / 255f
+                        val r = ((px ushr 16) and 0xFF) * alpha
+                        val g = ((px ushr 8) and 0xFF) * alpha
+                        val b = (px and 0xFF) * alpha
                         minA = minOf(minA, a)
                         minR = minOf(minR, r)
                         minG = minOf(minG, g)
@@ -236,16 +252,19 @@ object LanczosResampler {
                     for (t in 0 until count) {
                         val w = vTable.weights[wBase + t]
                         val px = tempPixels[(start + t) * targetW + x]
-                        aSum += ((px ushr 24) and 0xFF) * w
-                        rSum += ((px ushr 16) and 0xFF) * w
-                        gSum += ((px ushr 8) and 0xFF) * w
-                        bSum += (px and 0xFF) * w
+                        val alpha = (px ushr 24) and 0xFF
+                        val alphaScale = alpha / 255f
+                        aSum += alpha * w
+                        rSum += ((px ushr 16) and 0xFF) * alphaScale * w
+                        gSum += ((px ushr 8) and 0xFF) * alphaScale * w
+                        bSum += (px and 0xFF) * alphaScale * w
                     }
 
                     val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
-                    val r = (clampToRange(rSum, minR, maxR) + 0.5f).toInt()
-                    val g = (clampToRange(gSum, minG, maxG) + 0.5f).toInt()
-                    val b = (clampToRange(bSum, minB, maxB) + 0.5f).toInt()
+                    val alpha = a / 255f
+                    val r = unpremultiply(clampToRange(rSum, minR, maxR), alpha)
+                    val g = unpremultiply(clampToRange(gSum, minG, maxG), alpha)
+                    val b = unpremultiply(clampToRange(bSum, minB, maxB), alpha)
                     dstPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
@@ -254,5 +273,10 @@ object LanczosResampler {
         val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         out.setPixels(dstPixels, 0, targetW, 0, 0, targetW, targetH)
         return out
+    }
+
+    private fun unpremultiply(value: Float, alpha: Float): Int {
+        if (alpha <= 0f) return 0
+        return (value / alpha + 0.5f).toInt().coerceIn(0, 255)
     }
 }

@@ -52,6 +52,9 @@ class MainActivity : AppCompatActivity() {
 
     private var hudVisible = true
     private var isOpeningPdf = false
+    @Volatile
+    private var activityDestroyed = false
+    private val documentLifecycleLock = Any()
     private var currentSelectedWord: String? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val hudHandler = Handler(Looper.getMainLooper())
@@ -66,10 +69,12 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
 
         ioExecutor.execute {
-            val opened = engine.openDocument(uri)
+            val opened = synchronized(documentLifecycleLock) {
+                if (activityDestroyed) false else engine.openDocument(uri)
+            }
             runOnUiThread {
                 isOpeningPdf = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (activityDestroyed || isFinishing || isDestroyed) return@runOnUiThread
                 if (opened) {
                     canvasView.onDocumentLoaded()
                     scheduleHudAutoHide()
@@ -186,7 +191,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         snipOverlay.onSnipConfirmed = { croppedBmp ->
-            aiSheet.searchImage(croppedBmp, "Define this image")
+            try {
+                aiSheet.searchImage(croppedBmp, "Define this image")
+            } finally {
+                if (!croppedBmp.isRecycled) croppedBmp.recycle()
+            }
         }
     }
 
@@ -257,6 +266,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        synchronized(documentLifecycleLock) {
+            activityDestroyed = true
+        }
         hudHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
         aiSheet.closeAndWipe()

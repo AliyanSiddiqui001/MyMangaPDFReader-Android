@@ -12,7 +12,9 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -32,9 +34,17 @@ class ReaderCanvasView @JvmOverloads constructor(
     var onWordSelected: ((String?) -> Unit)? = null
     var onCenterTapped: (() -> Unit)? = null
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private var executor: ExecutorService = newRenderExecutor()
     private val bmpCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
     private val pendingKeys = mutableSetOf<String>()
+    private val renderTasks = mutableMapOf<String, Future<*>>()
+    private val cacheBudgetBytes = (Runtime.getRuntime().maxMemory() / 8)
+        .coerceIn(16L * 1024 * 1024, 64L * 1024 * 1024)
+    private var cacheBytes = 0L
+    private var renderGeneration = 0
+    private var regionGeneration = 0
+    private var layoutRequestId = 0
+    private var layoutTask: Future<*>? = null
 
     private var singlePageRect = RectF()
     private val proseSlots = mutableListOf<RectF>()
@@ -80,6 +90,8 @@ class ReaderCanvasView @JvmOverloads constructor(
         strokeWidth = 2.5f
     }
 
+    private fun newRenderExecutor(): ExecutorService = Executors.newSingleThreadExecutor()
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             if (draggingHandle != 0) return false
@@ -89,6 +101,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX = detector.focusX - (detector.focusX - panX) * ratio
             panY = detector.focusY - (detector.focusY - panY) * ratio
             clampPan()
+            cancelObsoleteRegionRequests()
             scheduleCrispLanczosPass()
             invalidate()
             return true
@@ -116,21 +129,14 @@ class ReaderCanvasView @JvmOverloads constructor(
                 val target = 2.85f
                 val sceneTapX = (e.x - panX) / scaleFactor
                 val sceneTapY = (e.y - panY) / scaleFactor
-                val ratio = target / scaleFactor
                 scaleFactor = target
-
-                if (mode == "prose") {
-                    panX = e.x - sceneTapX * scaleFactor
-                    panY = e.y - sceneTapY * scaleFactor
-                } else {
-                    val pageCenterX = if (singlePageRect.width() > 0f) singlePageRect.centerX() else width / 2f
-                    panX = (width / 2f) - pageCenterX * scaleFactor
-                    panY = e.y - (e.y - panY) * ratio
-                }
+                panX = e.x - sceneTapX * scaleFactor
+                panY = e.y - sceneTapY * scaleFactor
                 isZoomed250 = true
             } else {
                 resetZoomAndPan()
             }
+            cancelObsoleteRegionRequests()
             clampPan()
             crispZoomScale = scaleFactor
             crispPanX = panX
@@ -147,6 +153,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX -= distX
             panY -= distY
             clampPan()
+            cancelObsoleteRegionRequests()
             scheduleCrispLanczosPass()
             if (mode == "prose") updateCurrentProsePageFromScroll()
             invalidate()
@@ -182,6 +189,8 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     fun onDocumentLoaded() {
         clearCache()
+        layoutRequestId++
+        layoutTask?.cancel(true)
         clearSelection()
         currentPage = 0
         resetZoomAndPan()
@@ -192,6 +201,8 @@ class ReaderCanvasView @JvmOverloads constructor(
     fun setReadingMode(newMode: String) {
         if (mode == newMode) return
         mode = newMode
+        layoutRequestId++
+        layoutTask?.cancel(true)
         clearSelection()
         resetZoomAndPan()
         updateCanvasBackground()
@@ -232,6 +243,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val total = engine?.pageCount ?: 0
         if (total == 0) return
         currentPage = targetIndex.coerceIn(0, total - 1)
+        cancelObsoleteRegionRequests()
         clearSelection()
         resetZoomAndPan()
         if (mode == "prose" && currentPage in proseSlots.indices) {
@@ -261,6 +273,8 @@ class ReaderCanvasView @JvmOverloads constructor(
         if (total == 0 || width <= 0 || height <= 0) return
 
         if (mode != "prose") {
+            layoutRequestId++
+            layoutTask?.cancel(true)
             val aspect = eng.getPageAspectRatio(currentPage)
             val vw = width * 0.98f
             val vh = height * 0.98f
@@ -277,20 +291,44 @@ class ReaderCanvasView @JvmOverloads constructor(
             val top = (height - fitH) / 2f
             singlePageRect.set(left, top, left + fitW, top + fitH)
         } else {
+            val requestId = ++layoutRequestId
+            val availableWidth = width
+            val availableHeight = height
             proseSlots.clear()
-            val slotW = width * 0.94f
-            var y = 16f
-            val gap = 28f
-            for (i in 0 until total) {
-                val aspect = eng.getPageAspectRatio(i)
-                val fitHeightSlotW = (height * 0.94f * aspect).coerceAtMost(slotW)
-                val pageSlotW = fitHeightSlotW.coerceAtLeast(64f)
-                val pageLeft = (width - pageSlotW) / 2f
-                val slotH = pageSlotW / aspect
-                proseSlots.add(RectF(pageLeft, y, pageLeft + pageSlotW, y + slotH))
-                y += slotH + gap
+            proseTotalHeight = 0f
+            layoutTask?.cancel(true)
+            layoutTask = executor.submit {
+                val slots = ArrayList<RectF>(total)
+                val slotW = availableWidth * 0.94f
+                var y = 16f
+                val gap = 28f
+                for (i in 0 until total) {
+                    if (Thread.currentThread().isInterrupted) return@submit
+                    val aspect = eng.getPageAspectRatio(i).coerceAtLeast(0.0001f)
+                    val fitHeightSlotW = (availableHeight * 0.94f * aspect).coerceAtMost(slotW)
+                    val pageSlotW = fitHeightSlotW.coerceAtLeast(64f)
+                    val pageLeft = (availableWidth - pageSlotW) / 2f
+                    val slotH = pageSlotW / aspect
+                    slots.add(RectF(pageLeft, y, pageLeft + pageSlotW, y + slotH))
+                    y += slotH + gap
+                }
+                post {
+                    if (requestId != layoutRequestId || mode != "prose" ||
+                        engine !== eng || width != availableWidth || height != availableHeight
+                    ) return@post
+                    proseSlots.clear()
+                    proseSlots.addAll(slots)
+                    proseTotalHeight = y
+                    if (currentPage in proseSlots.indices) {
+                        panY = -proseSlots[currentPage].top
+                        clampPan()
+                    }
+                    onPageChanged?.invoke(currentPage + 1, total)
+                    invalidate()
+                }
             }
-            proseTotalHeight = y
+            invalidate()
+            return
         }
         onPageChanged?.invoke(currentPage + 1, total)
         invalidate()
@@ -312,8 +350,11 @@ class ReaderCanvasView @JvmOverloads constructor(
         } else {
             val visTop = (-panY) / scaleFactor - height
             val visBot = (-panY + height) / scaleFactor + height
-            for (i in proseSlots.indices) {
+            var firstVisible = proseSlots.binarySearchBy(visTop) { it.bottom }
+            if (firstVisible < 0) firstVisible = -firstVisible - 1
+            for (i in firstVisible until proseSlots.size) {
                 val r = proseSlots[i]
+                if (r.top > visBot) break
                 if (r.bottom >= visTop && r.top <= visBot) {
                     drawPageInRect(canvas, i, r, activeTheme)
                 }
@@ -360,17 +401,15 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private fun drawPageInRect(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
         val basePhysW = dest.width().toInt().coerceIn(64, 3600)
-        val targetKey = "${pageIndex}_${basePhysW}_$theme"
+        val targetKey = "${renderGeneration}_${pageIndex}_${basePhysW}_$theme"
         val baseBmp = bmpCache[targetKey]
 
         if (baseBmp != null && !baseBmp.isRecycled) {
             canvas.drawBitmap(baseBmp, null, dest, previewPaint)
-            if (mode != "prose" && pageIndex == currentPage) {
-                prefetchAdjacentPages(theme)
-            }
         } else {
             val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
-                k.startsWith("${pageIndex}_") && k.endsWith("_$theme") && !v.isRecycled
+                k.startsWith("${renderGeneration}_${pageIndex}_") &&
+                    k.endsWith("_$theme") && !v.isRecycled
             }?.value
 
             if (fallbackBmp != null) {
@@ -381,6 +420,9 @@ class ReaderCanvasView @JvmOverloads constructor(
             requestBitmapAsync(pageIndex, basePhysW, theme, targetKey)
         }
         drawCrispVisibleRegion(canvas, pageIndex, dest, theme)
+        if (baseBmp != null && mode != "prose" && pageIndex == currentPage) {
+            prefetchAdjacentPages(theme)
+        }
     }
 
     private fun drawCrispVisibleRegion(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
@@ -411,11 +453,11 @@ class ReaderCanvasView @JvmOverloads constructor(
         val targetWidth = ceil(visible.width() * scaleFactor).toInt().coerceAtLeast(1)
         val targetHeight = ceil(visible.height() * scaleFactor).toInt().coerceAtLeast(1)
         val regionKey = listOf(
-            "region", pageIndex, theme,
-            (normalized.left * 10_000).toInt(),
-            (normalized.top * 10_000).toInt(),
-            (normalized.right * 10_000).toInt(),
-            (normalized.bottom * 10_000).toInt(),
+            "region", renderGeneration, regionGeneration, pageIndex, theme,
+            java.lang.Float.floatToIntBits(normalized.left),
+            java.lang.Float.floatToIntBits(normalized.top),
+            java.lang.Float.floatToIntBits(normalized.right),
+            java.lang.Float.floatToIntBits(normalized.bottom),
             targetWidth, targetHeight
         ).joinToString("_")
         val regionBitmap = bmpCache[regionKey]
@@ -441,29 +483,14 @@ class ReaderCanvasView @JvmOverloads constructor(
         theme: String,
         key: String
     ) {
-        if (pendingKeys.contains(key)) return
-        pendingKeys.add(key)
         val region = RectF(normalizedRegion)
-        executor.execute {
-            val bmp = engine?.renderPageRegionBitmap(pageIndex, region, targetWidth, targetHeight, theme)
-            post {
-                pendingKeys.remove(key)
-                if (bmp != null && !bmp.isRecycled) {
-                    while (bmpCache.size >= 6) {
-                        val eldestKey = bmpCache.keys.firstOrNull() ?: break
-                        val evicted = bmpCache.remove(eldestKey)
-                        if (evicted != null && !evicted.isRecycled) {
-                            evicted.recycle()
-                        }
-                    }
-                    bmpCache[key] = bmp
-                    invalidate()
-                }
-            }
+        queueBitmapRequest(key) { eng ->
+            eng.renderPageRegionBitmap(pageIndex, region, targetWidth, targetHeight, theme)
         }
     }
 
     private fun prefetchAdjacentPages(theme: String) {
+        if (pendingKeys.isNotEmpty()) return
         val eng = engine ?: return
         val total = eng.pageCount
         val neighbors = listOf(currentPage + 1, currentPage - 1)
@@ -474,7 +501,7 @@ class ReaderCanvasView @JvmOverloads constructor(
                 val vh = height * 0.98f
                 val fitW = if (vw / vh < aspect) vw else vh * aspect
                 val physW = fitW.toInt().coerceIn(64, 3600)
-                val key = "${adj}_${physW}_$theme"
+                val key = "${renderGeneration}_${adj}_${physW}_$theme"
                 if (!bmpCache.containsKey(key) && !pendingKeys.contains(key)) {
                     requestBitmapAsync(adj, physW, theme, key)
                 }
@@ -483,24 +510,55 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
+        queueBitmapRequest(key) { eng -> eng.renderPageBitmap(pageIndex, reqW, theme) }
+    }
+
+    private fun queueBitmapRequest(key: String, render: (PdfPageEngine) -> Bitmap?) {
         if (pendingKeys.contains(key)) return
+        val eng = engine ?: return
         pendingKeys.add(key)
-        executor.execute {
-            val bmp = engine?.renderPageBitmap(pageIndex, reqW, theme)
-            post {
+        val generation = renderGeneration
+        val requestedRegionGeneration = if (key.startsWith("region_")) regionGeneration else null
+        val task = executor.submit {
+            val bmp = try {
+                render(eng)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                null
+            }
+            val posted = post {
                 pendingKeys.remove(key)
+                renderTasks.remove(key)
+                if (generation != renderGeneration || requestedRegionGeneration != null &&
+                    requestedRegionGeneration != regionGeneration || engine !== eng ||
+                    !isAttachedToWindow
+                ) {
+                    if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                    return@post
+                }
                 if (bmp != null && !bmp.isRecycled) {
-                    while (bmpCache.size >= 6) {
-                        val eldestKey = bmpCache.keys.firstOrNull() ?: break
-                        val evicted = bmpCache.remove(eldestKey)
-                        if (evicted != null && !evicted.isRecycled) {
-                            evicted.recycle()
-                        }
-                    }
-                    bmpCache[key] = bmp
+                    putBitmapInCache(key, bmp)
                     invalidate()
                 }
             }
+            if (!posted && bmp != null && !bmp.isRecycled) bmp.recycle()
+        }
+        renderTasks[key] = task
+    }
+
+    private fun putBitmapInCache(key: String, bitmap: Bitmap) {
+        val previous = bmpCache.remove(key)
+        if (previous != null) {
+            cacheBytes -= previous.allocationByteCount.toLong()
+            if (!previous.isRecycled) previous.recycle()
+        }
+        bmpCache[key] = bitmap
+        cacheBytes += bitmap.allocationByteCount.toLong()
+        while (cacheBytes > cacheBudgetBytes && bmpCache.size > 1) {
+            val eldestKey = bmpCache.keys.firstOrNull() ?: break
+            val evicted = bmpCache.remove(eldestKey) ?: break
+            cacheBytes -= evicted.allocationByteCount.toLong()
+            if (!evicted.isRecycled) evicted.recycle()
         }
     }
     private fun findNearestWordIndex(words: List<WordBox>, normX: Float, normY: Float, maxRadius: Float): Int {
@@ -541,10 +599,12 @@ class ReaderCanvasView @JvmOverloads constructor(
         val normX = (sceneX - pageRect.left) / pageRect.width()
         val normY = (sceneY - pageRect.top) / pageRect.height()
 
+        val generation = renderGeneration
         executor.execute {
             val words = eng.getNormalizedWords(targetPage)
             val hitIdx = findNearestWordIndex(words, normX, normY, maxRadius = 0.045f)
             post {
+                if (generation != renderGeneration || engine !== eng || !isAttachedToWindow) return@post
                 if (hitIdx >= 0) {
                     selPageIndex = targetPage
                     selPageWords = words
@@ -594,24 +654,36 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private fun updateCurrentProsePageFromScroll() {
         val centerSceneY = (-panY + height / 2f) / scaleFactor
-        for (i in proseSlots.indices) {
-            if (centerSceneY in proseSlots[i].top..proseSlots[i].bottom) {
-                if (currentPage != i) {
-                    currentPage = i
-                    onPageChanged?.invoke(currentPage + 1, proseSlots.size)
-                }
-                break
-            }
+        var index = proseSlots.binarySearchBy(centerSceneY) { it.bottom }
+        if (index < 0) index = -index - 1
+        if (index in proseSlots.indices && centerSceneY >= proseSlots[index].top &&
+            currentPage != index
+        ) {
+            currentPage = index
+            onPageChanged?.invoke(currentPage + 1, proseSlots.size)
         }
     }
 
     private fun clampPan() {
-        val contentW = width * scaleFactor
-        val contentH = if (mode == "prose") proseTotalHeight * scaleFactor else height * scaleFactor
         val marginX = width * 0.06f
         val marginY = height * 0.06f
-        panX = if (contentW <= width) (width - contentW) / 2f else panX.coerceIn(width - contentW - marginX, marginX)
-        panY = if (contentH <= height) (height - contentH) / 2f else panY.coerceIn(height - contentH - marginY, marginY)
+        val bounds = if (mode == "prose" && proseSlots.isNotEmpty()) {
+            RectF(0f, 0f, width.toFloat(), proseTotalHeight)
+        } else {
+            singlePageRect
+        }
+        val contentW = bounds.width() * scaleFactor
+        val contentH = bounds.height() * scaleFactor
+        panX = if (contentW <= width) {
+            (width - contentW) / 2f - bounds.left * scaleFactor
+        } else {
+            panX.coerceIn(width - bounds.right * scaleFactor - marginX, marginX - bounds.left * scaleFactor)
+        }
+        panY = if (contentH <= height) {
+            (height - contentH) / 2f - bounds.top * scaleFactor
+        } else {
+            panY.coerceIn(height - bounds.bottom * scaleFactor - marginY, marginY - bounds.top * scaleFactor)
+        }
     }
 
     private fun resetZoomAndPan() {
@@ -643,16 +715,37 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private fun clearCache() {
         removeCallbacks(crispPassRunnable)
+        renderGeneration++
+        regionGeneration++
+        renderTasks.values.forEach { it.cancel(true) }
+        renderTasks.clear()
         val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
+        cacheBytes = 0L
         pendingKeys.clear()
         toRecycle.forEach { if (!it.isRecycled) it.recycle() }
     }
 
+    private fun cancelObsoleteRegionRequests() {
+        regionGeneration++
+        val obsoleteKeys = renderTasks.keys.filter { it.startsWith("region_") }
+        obsoleteKeys.forEach { key ->
+            renderTasks.remove(key)?.cancel(true)
+            pendingKeys.remove(key)
+        }
+    }
+
     override fun onDetachedFromWindow() {
         clearCache()
+        layoutRequestId++
+        layoutTask?.cancel(true)
         executor.shutdownNow()
         super.onDetachedFromWindow()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (executor.isShutdown) executor = newRenderExecutor()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

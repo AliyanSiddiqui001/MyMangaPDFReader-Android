@@ -6,12 +6,8 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import com.artifex.mupdf.fitz.ColorSpace
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.Matrix
-import com.artifex.mupdf.fitz.PDFDocument
-import com.artifex.mupdf.fitz.PDFObject
-import com.artifex.mupdf.fitz.PDFPage
 import com.artifex.mupdf.fitz.SeekableInputStream
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import java.io.FileInputStream
@@ -30,38 +26,26 @@ class PdfPageEngine(private val context: Context) {
     private val aspectCache = mutableMapOf<Int, Float>()
 
     private var cachedMasterPage = -1
+    private var cachedMasterRequestWidth = 0
     private var cachedMasterBmp: Bitmap? = null
 
     @Volatile
     var pageCount: Int = 0
         private set
 
-    init {
-        cleanOldCache()
-    }
-
-    private fun cleanOldCache() {
-        try {
-            context.cacheDir?.listFiles()?.forEach { file ->
-                if (file.name.startsWith("active_book") ||
-                    file.name.startsWith("PDFBox") ||
-                    file.name.endsWith(".pdf") ||
-                    file.name.endsWith(".tmp")
-                ) {
-                    file.deleteRecursively()
-                }
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     fun openDocument(uri: Uri): Boolean {
         synchronized(this) {
             closeInternal()
+            var descriptor: ParcelFileDescriptor? = null
+            var inputStream: FileInputStream? = null
+            var openedDoc: Document? = null
             return try {
-                val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return false
-                val inputStream = FileInputStream(descriptor.fileDescriptor)
-                val channel = inputStream.channel
+                val openedDescriptor = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: return false
+                descriptor = openedDescriptor
+                val openedStream = FileInputStream(openedDescriptor.fileDescriptor)
+                inputStream = openedStream
+                val channel = openedStream.channel
 
                 val seekable = object : SeekableInputStream {
                     override fun seek(offset: Long, whence: Int): Long {
@@ -86,23 +70,27 @@ class PdfPageEngine(private val context: Context) {
                 }
 
                 val mupdfDoc = Document.openDocument(seekable, "application/pdf")
+                openedDoc = mupdfDoc
                 val count = mupdfDoc.countPages()
                 if (count <= 0) {
-                    mupdfDoc.destroy()
-                    inputStream.close()
-                    descriptor.close()
                     return false
                 }
 
                 pfd = descriptor
                 fis = inputStream
                 doc = mupdfDoc
+                descriptor = null
+                inputStream = null
+                openedDoc = null
                 pageCount = count
                 true
             } catch (t: Throwable) {
                 t.printStackTrace()
-                closeInternal()
                 false
+            } finally {
+                try { openedDoc?.destroy() } catch (_: Throwable) {}
+                try { inputStream?.close() } catch (_: Throwable) {}
+                try { descriptor?.close() } catch (_: Throwable) {}
             }
         }
     }
@@ -112,167 +100,79 @@ class PdfPageEngine(private val context: Context) {
             aspectCache[pageIndex]?.let { return it }
             val d = doc ?: return 0.7f
             if (pageIndex !in 0 until pageCount) return 0.7f
+            var page: com.artifex.mupdf.fitz.Page? = null
             return try {
-                val page = d.loadPage(pageIndex)
-                val bounds = page.bounds
+                val loadedPage = d.loadPage(pageIndex)
+                page = loadedPage
+                val bounds = loadedPage.bounds
                 val w = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
                 val h = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
-                page.destroy()
                 val ratio = w / h
                 aspectCache[pageIndex] = ratio
                 ratio
             } catch (_: Throwable) {
                 0.7f
+            } finally {
+                try { page?.destroy() } catch (_: Throwable) {}
             }
-        }
-    }
-    private fun findSingleImageRef(resObj: PDFObject?, depth: Int = 0): PDFObject? {
-        if (resObj == null || depth > 3) return null
-        val xobjDict = resObj.get("XObject") ?: return null
-        if (!xobjDict.isDictionary) return null
-
-        val count = xobjDict.size()
-        var foundImg: PDFObject? = null
-        var imgCount = 0
-
-        for (i in 0 until count) {
-            val valObj = xobjDict.get(i) ?: continue
-            val subtype = valObj.get("Subtype")?.asName()
-            if (subtype == "Image") {
-                imgCount++
-                foundImg = valObj
-            } else if (subtype == "Form") {
-                val nestedRes = valObj.get("Resources")
-                val nestedImg = findSingleImageRef(nestedRes, depth + 1)
-                if (nestedImg != null) {
-                    imgCount++
-                    foundImg = nestedImg
-                }
-            }
-        }
-        return if (imgCount == 1) foundImg else null
-    }
-
-    private fun extractUntouchedEmbeddedBitmap(
-        pdfDoc: PDFDocument,
-        pdfPage: PDFPage
-    ): Bitmap? {
-        var fitzImg: com.artifex.mupdf.fitz.Image? = null
-        var rawPix: com.artifex.mupdf.fitz.Pixmap? = null
-        return try {
-            val pageObj = pdfPage.getObject() ?: return null
-            val resObj = pageObj.get("Resources") ?: return null
-            val singleImageRef = findSingleImageRef(resObj) ?: return null
-
-            fitzImg = pdfDoc.loadImage(singleImageRef)
-            rawPix = fitzImg.toPixmap()
-
-            val w = rawPix.width
-            val h = rawPix.height
-            val n = rawPix.numberOfComponents
-            val hasAlpha = rawPix.alpha
-            if (w < 100 || h < 100) return null
-
-            val samples = rawPix.samples
-            val stride = rawPix.stride
-            val pixels = IntArray(w * h)
-
-            for (y in 0 until h) {
-                val rowStart = y * stride
-                val dstStart = y * w
-                for (x in 0 until w) {
-                    val idx = rowStart + x * n
-                    val r: Int
-                    val g: Int
-                    val b: Int
-                    if (n >= 3 && (!hasAlpha || n >= 4)) {
-                        r = samples[idx].toInt() and 0xFF
-                        g = samples[idx + 1].toInt() and 0xFF
-                        b = samples[idx + 2].toInt() and 0xFF
-                    } else if (n == 1 || (n == 2 && hasAlpha)) {
-                        val gray = samples[idx].toInt() and 0xFF
-                        r = gray
-                        g = gray
-                        b = gray
-                    } else {
-                        return null
-                    }
-                    pixels[dstStart + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                }
-            }
-
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.setPixels(pixels, 0, w, 0, 0, w, h)
-            bmp
-        } catch (_: Throwable) {
-            null
-        } finally {
-            try { rawPix?.destroy() } catch (_: Throwable) {}
-            try { fitzImg?.destroy() } catch (_: Throwable) {}
         }
     }
 
     private fun getOrBuildMasterBitmap(pageIndex: Int, targetPhysWidth: Int): Bitmap? {
         val d = doc ?: return null
-        val desiredMasterW = maxOf(targetPhysWidth * 2, 2600).coerceIn(600, 3800)
+        val desiredMasterW = maxOf(targetPhysWidth, 2600).coerceIn(600, 3800)
 
         val existing = cachedMasterBmp
-        if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled) {
+        if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled &&
+            cachedMasterRequestWidth >= desiredMasterW
+        ) {
             return existing
         }
 
         var page: com.artifex.mupdf.fitz.Page? = null
         var dev: AndroidDrawDevice? = null
+        var renderBmp: Bitmap? = null
         return try {
-            page = d.loadPage(pageIndex)
+            val loadedPage = d.loadPage(pageIndex)
+            page = loadedPage
 
-            var masterBmp: Bitmap? = null
-            if (d is PDFDocument && page is PDFPage) {
-                masterBmp = extractUntouchedEmbeddedBitmap(d, page)
-            }
+            val bounds = loadedPage.bounds
+            val pdfW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
+            val pdfH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
+            val scale = minOf(desiredMasterW / pdfW, 5200f / pdfH)
+            val mw = ceil(pdfW * scale).toInt().coerceAtLeast(1)
+            val mh = ceil(pdfH * scale).toInt().coerceAtLeast(1)
 
-            if (masterBmp == null) {
-                val bounds = page.bounds
-                val pdfW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
-                val pdfH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
-                val aspect = pdfH / pdfW
+            val bmp = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
+            renderBmp = bmp
+            bmp.eraseColor(Color.WHITE)
 
-                var mw = desiredMasterW
-                var mh = (mw * aspect).toInt().coerceAtLeast(600)
-                if (mh > 5200) {
-                    mh = 5200
-                    mw = (mh / aspect).toInt().coerceAtLeast(600)
-                }
+            val ctm = Matrix(scale, 0f, 0f, scale, -bounds.x0 * scale, -bounds.y0 * scale)
 
-                val bmp = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(Color.WHITE)
+            val device = AndroidDrawDevice(bmp, 0, 0, 0, 0, mw, mh)
+            dev = device
+            loadedPage.run(device, ctm, null)
+            device.close()
+            device.destroy()
+            dev = null
 
-                val scaleX = mw / pdfW
-                val scaleY = mh / pdfH
-                val ctm = Matrix(scaleX, 0f, 0f, scaleY, -bounds.x0 * scaleX, -bounds.y0 * scaleY)
-
-                dev = AndroidDrawDevice(bmp, 0, 0, 0, 0, mw, mh)
-                page.run(dev, ctm, null)
-                dev.close()
-                dev.destroy()
-                dev = null
-                masterBmp = bmp
-            }
-
-            page.destroy()
+            loadedPage.destroy()
             page = null
 
-            val validMaster = masterBmp ?: return null
+            val validMaster = bmp
+            renderBmp = null
             if (existing != null && existing !== validMaster && !existing.isRecycled) {
                 existing.recycle()
             }
             cachedMasterPage = pageIndex
+            cachedMasterRequestWidth = desiredMasterW
             cachedMasterBmp = validMaster
             validMaster
         } catch (t: Throwable) {
             t.printStackTrace()
             try { dev?.destroy() } catch (_: Throwable) {}
             try { page?.destroy() } catch (_: Throwable) {}
+            try { renderBmp?.recycle() } catch (_: Throwable) {}
             null
         }
     }
@@ -285,16 +185,15 @@ class PdfPageEngine(private val context: Context) {
             if (doc == null || pageIndex !in 0 until pageCount) return null
 
             return try {
-                val master = getOrBuildMasterBitmap(pageIndex, targetPhysWidth) ?: return null
-                val aspect = master.height.toFloat() / master.width.toFloat().coerceAtLeast(1f)
-
                 var w = targetPhysWidth.coerceIn(64, 3600)
-                var h = (w * aspect).toInt().coerceAtLeast(64)
+                val aspect = getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
+                var h = (w / aspect).toInt().coerceAtLeast(64)
                 if (h > 4800) {
                     h = 4800
-                    w = (h / aspect).toInt().coerceAtLeast(64)
+                    w = (h * aspect).toInt().coerceAtLeast(64)
                 }
 
+                val master = getOrBuildMasterBitmap(pageIndex, w) ?: return null
                 val crispBmp = LanczosResampler.resize(master, w, h)
 
                 if (proseTheme == "original") return crispBmp
@@ -322,6 +221,10 @@ class PdfPageEngine(private val context: Context) {
             var dev: AndroidDrawDevice? = null
             var renderBmp: Bitmap? = null
             return try {
+                if (!normalizedRegion.left.isFinite() || !normalizedRegion.top.isFinite() ||
+                    !normalizedRegion.right.isFinite() || !normalizedRegion.bottom.isFinite() ||
+                    targetWidth <= 0 || targetHeight <= 0
+                ) return null
                 val loadedPage = d.loadPage(pageIndex)
                 page = loadedPage
                 val bounds = loadedPage.bounds
@@ -495,6 +398,7 @@ class PdfPageEngine(private val context: Context) {
         val master = cachedMasterBmp
         cachedMasterBmp = null
         cachedMasterPage = -1
+        cachedMasterRequestWidth = 0
         if (master != null && !master.isRecycled) {
             master.recycle()
         }
@@ -505,6 +409,5 @@ class PdfPageEngine(private val context: Context) {
         fis = null
         pfd = null
         pageCount = 0
-        cleanOldCache()
     }
 }

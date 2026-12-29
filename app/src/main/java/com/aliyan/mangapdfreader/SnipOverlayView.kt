@@ -51,6 +51,7 @@ class SnipOverlayView @JvmOverloads constructor(
     private val cancelBtnRect = RectF()
 
     fun startSnip(screenBitmap: Bitmap) {
+        releaseFrozenBitmap()
         frozenBitmap = screenBitmap
         val cx = screenBitmap.width / 2f
         val cy = screenBitmap.height / 2f
@@ -171,8 +172,11 @@ class SnipOverlayView @JvmOverloads constructor(
         )
         if (src.width() >= 10 && src.height() >= 10) {
             val cropped = Bitmap.createBitmap(bmp, src.left, src.top, src.width(), src.height())
-            closeOverlay()
-            onSnipConfirmed?.invoke(cropped)
+            frozenBitmap = null
+            visibility = GONE
+            if (bmp !== cropped && !bmp.isRecycled) bmp.recycle()
+            val callback = onSnipConfirmed
+            if (callback != null) callback(cropped) else cropped.recycle()
         } else {
             closeOverlay()
         }
@@ -180,7 +184,17 @@ class SnipOverlayView @JvmOverloads constructor(
 
     private fun closeOverlay() {
         visibility = GONE
+        releaseFrozenBitmap()
+    }
+
+    private fun releaseFrozenBitmap() {
+        frozenBitmap?.let { if (!it.isRecycled) it.recycle() }
         frozenBitmap = null
+    }
+
+    override fun onDetachedFromWindow() {
+        releaseFrozenBitmap()
+        super.onDetachedFromWindow()
     }
 
     private fun dist(x1: Float, y1: Float, x2: Float, y2: Float): Float {
