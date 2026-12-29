@@ -37,6 +37,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var executor: ExecutorService = newRenderExecutor()
     private val bmpCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
     private val regionTileValidation = mutableMapOf<String, Boolean>()
+    private val lastDrawState = mutableMapOf<Int, String>()
     private val pendingKeys = mutableSetOf<String>()
     private val renderTasks = mutableMapOf<String, Future<*>>()
     private val cacheBudgetBytes = (Runtime.getRuntime().maxMemory() / 8)
@@ -72,6 +73,10 @@ class ReaderCanvasView @JvmOverloads constructor(
         crispZoomScale = scaleFactor
         crispPanX = panX
         crispPanY = panY
+        ReaderDiagnostics.record(
+            "Zoom/pan settled page=$currentPage mode=$mode scale=$scaleFactor " +
+                "pan=${panX.toInt()},${panY.toInt()}"
+        )
         invalidate()
     }
 
@@ -243,7 +248,11 @@ class ReaderCanvasView @JvmOverloads constructor(
     fun goToPage(targetIndex: Int) {
         val total = engine?.pageCount ?: 0
         if (total == 0) return
+        val previousPage = currentPage
         currentPage = targetIndex.coerceIn(0, total - 1)
+        ReaderDiagnostics.record(
+            "Page navigation from=$previousPage to=$currentPage mode=$mode total=$total"
+        )
         cancelObsoleteRegionRequests()
         clearSelection()
         resetZoomAndPan()
@@ -406,6 +415,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val baseBmp = bmpCache[targetKey]
 
         if (baseBmp != null && !baseBmp.isRecycled) {
+            recordDrawState(pageIndex, "base", baseBmp)
             canvas.drawBitmap(baseBmp, null, dest, previewPaint)
         } else {
             val fallbackBmp = bmpCache.entries.lastOrNull { (k, v) ->
@@ -414,8 +424,10 @@ class ReaderCanvasView @JvmOverloads constructor(
             }?.value
 
             if (fallbackBmp != null) {
+                recordDrawState(pageIndex, "fallback", fallbackBmp)
                 canvas.drawBitmap(fallbackBmp, null, dest, previewPaint)
             } else {
+                recordDrawState(pageIndex, "placeholder", null)
                 canvas.drawRect(dest, slotPaint)
             }
             requestBitmapAsync(pageIndex, basePhysW, theme, targetKey)
@@ -468,6 +480,11 @@ class ReaderCanvasView @JvmOverloads constructor(
                 ?: hasVisibleContent(regionBitmap).also { regionTileValidation[regionKey] = it }
             if (isUsable) {
                 canvas.drawBitmap(regionBitmap, null, visible, previewPaint)
+            } else {
+                ReaderDiagnostics.record(
+                    "Blank region tile rejected page=$pageIndex bitmap=" +
+                        ReaderDiagnostics.bitmapSummary(regionBitmap)
+                )
             }
         } else {
             requestRegionBitmapAsync(
@@ -507,7 +524,10 @@ class ReaderCanvasView @JvmOverloads constructor(
         key: String
     ) {
         val region = RectF(normalizedRegion)
-        queueBitmapRequest(key) { eng ->
+        queueBitmapRequest(
+            key,
+            "region page=$pageIndex bounds=$region target=${targetWidth}x$targetHeight theme=$theme"
+        ) { eng ->
             eng.renderPageRegionBitmap(pageIndex, region, targetWidth, targetHeight, theme)
         }
     }
@@ -533,22 +553,36 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun requestBitmapAsync(pageIndex: Int, reqW: Int, theme: String, key: String) {
-        queueBitmapRequest(key) { eng -> eng.renderPageBitmap(pageIndex, reqW, theme) }
+        queueBitmapRequest(key, "page page=$pageIndex targetWidth=$reqW theme=$theme") { eng ->
+            eng.renderPageBitmap(pageIndex, reqW, theme)
+        }
     }
 
-    private fun queueBitmapRequest(key: String, render: (PdfPageEngine) -> Bitmap?) {
+    private fun queueBitmapRequest(
+        key: String,
+        description: String,
+        render: (PdfPageEngine) -> Bitmap?
+    ) {
         if (pendingKeys.contains(key)) return
         val eng = engine ?: return
         pendingKeys.add(key)
         val generation = renderGeneration
         val requestedRegionGeneration = if (key.startsWith("region_")) regionGeneration else null
+        ReaderDiagnostics.record("Render queued $description generation=$generation")
         val task = executor.submit {
+            val startedAt = System.nanoTime()
+            ReaderDiagnostics.record("Render started $description")
             val bmp = try {
                 render(eng)
             } catch (t: Throwable) {
-                t.printStackTrace()
+                ReaderDiagnostics.exception("Canvas render $description", t)
                 null
             }
+            ReaderDiagnostics.record(
+                "Render finished $description result=" +
+                    (bmp?.let { ReaderDiagnostics.bitmapSummary(it) } ?: "null") +
+                    " elapsedMs=${(System.nanoTime() - startedAt) / 1_000_000L}"
+            )
             val posted = post {
                 pendingKeys.remove(key)
                 renderTasks.remove(key)
@@ -556,12 +590,21 @@ class ReaderCanvasView @JvmOverloads constructor(
                     requestedRegionGeneration != regionGeneration || engine !== eng ||
                     !isAttachedToWindow
                 ) {
+                    ReaderDiagnostics.record(
+                        "Render discarded $description currentGeneration=$renderGeneration " +
+                            "attached=$isAttachedToWindow"
+                    )
                     if (bmp != null && !bmp.isRecycled) bmp.recycle()
                     return@post
                 }
                 if (bmp != null && !bmp.isRecycled) {
                     putBitmapInCache(key, bmp)
+                    if (key.startsWith("region_")) {
+                        regionTileValidation.remove(key)
+                    }
                     invalidate()
+                } else {
+                    ReaderDiagnostics.record("Render produced no bitmap $description")
                 }
             }
             if (!posted && bmp != null && !bmp.isRecycled) bmp.recycle()
@@ -577,12 +620,33 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
         bmpCache[key] = bitmap
         cacheBytes += bitmap.allocationByteCount.toLong()
+        ReaderDiagnostics.record(
+            "Cache insert type=${if (key.startsWith("region_")) "region" else "page"} " +
+                "bytes=${bitmap.allocationByteCount} cacheBytes=$cacheBytes entries=${bmpCache.size}"
+        )
         while (cacheBytes > cacheBudgetBytes && bmpCache.size > 1) {
             val eldestKey = bmpCache.keys.firstOrNull() ?: break
             val evicted = bmpCache.remove(eldestKey) ?: break
             regionTileValidation.remove(eldestKey)
             cacheBytes -= evicted.allocationByteCount.toLong()
+            ReaderDiagnostics.record(
+                "Cache evict key=$eldestKey bytes=${evicted.allocationByteCount} remaining=$cacheBytes"
+            )
             if (!evicted.isRecycled) evicted.recycle()
+        }
+    }
+
+    private fun recordDrawState(pageIndex: Int, state: String, bitmap: Bitmap?) {
+        val content = bitmap?.let {
+            if (hasVisibleContent(it)) "content" else "all-white"
+        } ?: "none"
+        val stateKey = "$renderGeneration:$state:$content"
+        if (lastDrawState[pageIndex] != stateKey) {
+            lastDrawState[pageIndex] = stateKey
+            ReaderDiagnostics.record(
+                "Canvas page=$pageIndex state=$state content=$content " +
+                    "bitmap=${bitmap?.let { ReaderDiagnostics.bitmapSummary(it) } ?: "none"}"
+            )
         }
     }
     private fun findNearestWordIndex(words: List<WordBox>, normX: Float, normY: Float, maxRadius: Float): Int {
@@ -746,6 +810,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
         regionTileValidation.clear()
+        lastDrawState.clear()
         cacheBytes = 0L
         pendingKeys.clear()
         toRecycle.forEach { if (!it.isRecycled) it.recycle() }

@@ -69,6 +69,20 @@
                     android:textSize="12sp" />
 
                 <Button
+                    android:id="@+id/btnCopyDebugLog"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginEnd="4dp"
+                    android:backgroundTint="#333337"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Copy Debug Log"
+                    android:textAllCaps="false"
+                    android:textColor="#F0F0F0"
+                    android:textSize="12sp" />
+
+                <Button
                     android:id="@+id/btnModeMangaRtl"
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"

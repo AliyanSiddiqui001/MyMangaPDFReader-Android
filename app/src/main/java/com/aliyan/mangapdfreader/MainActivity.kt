@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         if (uri == null || isOpeningPdf) return@registerForActivityResult
         isOpeningPdf = true
+        ReaderDiagnostics.record("Open document requested")
         aiSheet.closeAndWipe()
         Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
 
@@ -76,9 +77,11 @@ class MainActivity : AppCompatActivity() {
                 isOpeningPdf = false
                 if (activityDestroyed || isFinishing || isDestroyed) return@runOnUiThread
                 if (opened) {
+                    ReaderDiagnostics.record("Document opened pages=${engine.pageCount}")
                     canvasView.onDocumentLoaded()
                     scheduleHudAutoHide()
                 } else {
+                    ReaderDiagnostics.record("Document open failed")
                     Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -87,6 +90,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ReaderDiagnostics.record(
+            "Activity created device=${android.os.Build.MANUFACTURER} " +
+                "${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT}"
+        )
         enableImmersiveFullscreen()
         setContentView(R.layout.activity_main)
 
@@ -122,6 +129,15 @@ class MainActivity : AppCompatActivity() {
             if (!isOpeningPdf) {
                 openPdfLauncher.launch(arrayOf("application/pdf"))
             }
+        }
+
+        findViewById<Button>(R.id.btnCopyDebugLog).setOnClickListener {
+            ReaderDiagnostics.record("Diagnostic log copied by user")
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText("MyMangaPDFReader diagnostic log", ReaderDiagnostics.report())
+            )
+            Toast.makeText(this, "Diagnostic log copied. Paste it into your support message.", Toast.LENGTH_LONG).show()
         }
 
         btnModeMangaRtl.setOnClickListener { switchReadingMode("manga_rtl") }

@@ -90,6 +90,7 @@ class PdfPageEngine(private val context: Context) {
                 true
             } catch (t: Throwable) {
                 t.printStackTrace()
+                ReaderDiagnostics.exception("Open PDF", t)
                 false
             } finally {
                 try { openedDoc?.destroy() } catch (_: Throwable) {}
@@ -130,9 +131,14 @@ class PdfPageEngine(private val context: Context) {
         if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled &&
             cachedMasterRequestWidth >= desiredMasterW
         ) {
+            ReaderDiagnostics.record(
+                "Master cache hit page=$pageIndex size=${existing.width}x${existing.height} " +
+                    "requestedWidth=$desiredMasterW"
+            )
             return existing
         }
 
+        val startedAt = System.nanoTime()
         var page: com.artifex.mupdf.fitz.Page? = null
         var dev: AndroidDrawDevice? = null
         var renderBmp: Bitmap? = null
@@ -175,9 +181,18 @@ class PdfPageEngine(private val context: Context) {
             cachedMasterPage = pageIndex
             cachedMasterRequestWidth = desiredMasterW
             cachedMasterBmp = validMaster
+            ReaderDiagnostics.record(
+                "Master render complete page=$pageIndex bitmap=" +
+                    "${ReaderDiagnostics.bitmapSummary(validMaster)} " +
+                    "elapsedMs=${elapsedMs(startedAt)}"
+            )
             validMaster
         } catch (t: Throwable) {
             t.printStackTrace()
+            ReaderDiagnostics.exception(
+                "Master render page=$pageIndex requestedWidth=$desiredMasterW",
+                t
+            )
             try { dev?.destroy() } catch (_: Throwable) {}
             try { page?.destroy() } catch (_: Throwable) {}
             try { renderBmp?.recycle() } catch (_: Throwable) {}
@@ -190,8 +205,12 @@ class PdfPageEngine(private val context: Context) {
         proseTheme: String
     ): Bitmap? {
         synchronized(this) {
-            if (doc == null || pageIndex !in 0 until pageCount) return null
+            if (doc == null || pageIndex !in 0 until pageCount) {
+                ReaderDiagnostics.record("Page render rejected page=$pageIndex pageCount=$pageCount")
+                return null
+            }
 
+            val startedAt = System.nanoTime()
             return try {
                 var w = targetPhysWidth.coerceIn(64, 3600)
                 val aspect = getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
@@ -201,11 +220,18 @@ class PdfPageEngine(private val context: Context) {
                     w = (h * aspect).toInt().coerceAtLeast(64)
                 }
 
-                val master = getOrBuildMasterBitmap(pageIndex, w) ?: return null
+                val master = getOrBuildMasterBitmap(pageIndex, w) ?: run {
+                    ReaderDiagnostics.record("Page render has no master page=$pageIndex")
+                    return null
+                }
                 val resized = LanczosResampler.resize(master, w, h)
                 val crispBmp = if (hasVisibleContent(resized)) {
                     resized
                 } else {
+                    ReaderDiagnostics.record(
+                        "Page render sampled blank page=$pageIndex bitmap=" +
+                            ReaderDiagnostics.bitmapSummary(resized) + "; retrying direct MuPDF"
+                    )
                     val directRender = renderPageRegionBitmap(
                         pageIndex,
                         RectF(0f, 0f, 1f, 1f),
@@ -214,19 +240,36 @@ class PdfPageEngine(private val context: Context) {
                         "original"
                     )
                     if (directRender != null && hasVisibleContent(directRender)) {
+                        ReaderDiagnostics.record(
+                            "Direct full-page retry recovered page=$pageIndex bitmap=" +
+                                ReaderDiagnostics.bitmapSummary(directRender)
+                        )
                         resized.recycle()
                         directRender
                     } else {
+                        ReaderDiagnostics.record(
+                            "Direct full-page retry stayed blank page=$pageIndex " +
+                                "result=${directRender?.let { ReaderDiagnostics.bitmapSummary(it) } ?: "null"}"
+                        )
                         directRender?.recycle()
                         resized
                     }
                 }
 
+                ReaderDiagnostics.record(
+                    "Page render complete page=$pageIndex theme=$proseTheme " +
+                        "bitmap=${ReaderDiagnostics.bitmapSummary(crispBmp)} " +
+                        "elapsedMs=${elapsedMs(startedAt)}"
+                )
                 if (proseTheme == "original") return crispBmp
 
                 applyProseTheme(crispBmp, proseTheme)
             } catch (t: Throwable) {
                 t.printStackTrace()
+                ReaderDiagnostics.exception(
+                    "Page render page=$pageIndex targetWidth=$targetPhysWidth theme=$proseTheme",
+                    t
+                )
                 null
             }
         }
@@ -264,6 +307,11 @@ class PdfPageEngine(private val context: Context) {
             var page: com.artifex.mupdf.fitz.Page? = null
             var dev: AndroidDrawDevice? = null
             var renderBmp: Bitmap? = null
+            val startedAt = System.nanoTime()
+            ReaderDiagnostics.record(
+                "Region render start page=$pageIndex region=$normalizedRegion " +
+                    "target=${targetWidth}x$targetHeight theme=$proseTheme"
+            )
             return try {
                 if (!normalizedRegion.left.isFinite() || !normalizedRegion.top.isFinite() ||
                     !normalizedRegion.right.isFinite() || !normalizedRegion.bottom.isFinite() ||
@@ -321,9 +369,18 @@ class PdfPageEngine(private val context: Context) {
                 val result = LanczosResampler.resize(rendered, outputW, outputH)
                 rendered.recycle()
                 renderBmp = null
+                ReaderDiagnostics.record(
+                    "Region render complete page=$pageIndex bitmap=" +
+                        "${ReaderDiagnostics.bitmapSummary(result)} elapsedMs=${elapsedMs(startedAt)}"
+                )
                 if (proseTheme == "original") result else applyProseTheme(result, proseTheme)
             } catch (t: Throwable) {
                 t.printStackTrace()
+                ReaderDiagnostics.exception(
+                    "Region render page=$pageIndex region=$normalizedRegion " +
+                        "target=${targetWidth}x$targetHeight",
+                    t
+                )
                 null
             } finally {
                 try { dev?.destroy() } catch (_: Throwable) {}
@@ -353,6 +410,9 @@ class PdfPageEngine(private val context: Context) {
             inkR = 220f; inkG = 220f; inkB = 220f
             papR = 18f; papG = 18f; papB = 18f
         }
+
+        private fun elapsedMs(startedAt: Long): Long =
+            (System.nanoTime() - startedAt) / 1_000_000L
 
         for (i in pixels.indices) {
             val px = pixels[i]
