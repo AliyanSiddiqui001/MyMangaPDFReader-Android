@@ -163,23 +163,10 @@ class PdfPageEngine(private val context: Context) {
         var page: PDFPage? = null
         var image: com.artifex.mupdf.fitz.Image? = null
         var pixmap: com.artifex.mupdf.fitz.Pixmap? = null
-        var structuredText: com.artifex.mupdf.fitz.StructuredText? = null
         var output: Bitmap? = null
         return try {
             val loadedPage = pdfDoc.loadPage(pageIndex) as? PDFPage ?: return null
             page = loadedPage
-            if (requirePageAspectMatch) {
-                structuredText = loadedPage.toStructuredText()
-                val hasSelectableText = structuredText?.blocks?.any { block ->
-                    block.lines.any { line -> line.chars.isNotEmpty() }
-                } == true
-                if (hasSelectableText) {
-                    ReaderDiagnostics.record(
-                        "Embedded source rejected selectable text page=$pageIndex"
-                    )
-                    return null
-                }
-            }
             val resources = loadedPage.getObject()?.get("Resources") ?: return null
             val imageRef = findSingleImageRef(resources) ?: run {
                 ReaderDiagnostics.record(
@@ -283,7 +270,6 @@ class PdfPageEngine(private val context: Context) {
         } finally {
             try { pixmap?.destroy() } catch (_: Throwable) {}
             try { image?.destroy() } catch (_: Throwable) {}
-            try { structuredText?.destroy() } catch (_: Throwable) {}
             try { page?.destroy() } catch (_: Throwable) {}
         }
     }
