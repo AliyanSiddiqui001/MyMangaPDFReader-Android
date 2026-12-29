@@ -202,7 +202,25 @@ class PdfPageEngine(private val context: Context) {
                 }
 
                 val master = getOrBuildMasterBitmap(pageIndex, w) ?: return null
-                val crispBmp = LanczosResampler.resize(master, w, h)
+                val resized = LanczosResampler.resize(master, w, h)
+                val crispBmp = if (hasVisibleContent(resized)) {
+                    resized
+                } else {
+                    val directRender = renderPageRegionBitmap(
+                        pageIndex,
+                        RectF(0f, 0f, 1f, 1f),
+                        w,
+                        h,
+                        "original"
+                    )
+                    if (directRender != null && hasVisibleContent(directRender)) {
+                        resized.recycle()
+                        directRender
+                    } else {
+                        directRender?.recycle()
+                        resized
+                    }
+                }
 
                 if (proseTheme == "original") return crispBmp
 
@@ -212,6 +230,24 @@ class PdfPageEngine(private val context: Context) {
                 null
             }
         }
+    }
+
+    private fun hasVisibleContent(bitmap: Bitmap): Boolean {
+        val samplesPerAxis = 64
+        for (sampleY in 0 until samplesPerAxis) {
+            val y = ((sampleY + 0.5f) * bitmap.height / samplesPerAxis)
+                .toInt().coerceIn(0, bitmap.height - 1)
+            for (sampleX in 0 until samplesPerAxis) {
+                val x = ((sampleX + 0.5f) * bitmap.width / samplesPerAxis)
+                    .toInt().coerceIn(0, bitmap.width - 1)
+                val color = bitmap.getPixel(x, y)
+                if (android.graphics.Color.red(color) < 250 ||
+                    android.graphics.Color.green(color) < 250 ||
+                    android.graphics.Color.blue(color) < 250
+                ) return true
+            }
+        }
+        return false
     }
 
     fun renderPageRegionBitmap(
