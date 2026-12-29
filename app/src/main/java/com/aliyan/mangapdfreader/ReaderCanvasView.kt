@@ -36,6 +36,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private var executor: ExecutorService = newRenderExecutor()
     private val bmpCache = LinkedHashMap<String, Bitmap>(8, 0.75f, true)
+    private val regionTileValidation = mutableMapOf<String, Boolean>()
     private val pendingKeys = mutableSetOf<String>()
     private val renderTasks = mutableMapOf<String, Future<*>>()
     private val cacheBudgetBytes = (Runtime.getRuntime().maxMemory() / 8)
@@ -462,7 +463,12 @@ class ReaderCanvasView @JvmOverloads constructor(
         ).joinToString("_")
         val regionBitmap = bmpCache[regionKey]
         if (regionBitmap != null && !regionBitmap.isRecycled) {
-            canvas.drawBitmap(regionBitmap, null, visible, previewPaint)
+            val isUsable = regionTileValidation[regionKey]
+                ?: isRegionTileUsable(regionBitmap, pageIndex, dest, normalized, theme)
+                    .also { regionTileValidation[regionKey] = it }
+            if (isUsable) {
+                canvas.drawBitmap(regionBitmap, null, visible, previewPaint)
+            }
         } else {
             requestRegionBitmapAsync(
                 pageIndex,
@@ -474,6 +480,61 @@ class ReaderCanvasView @JvmOverloads constructor(
             )
         }
     }
+
+    private fun isRegionTileUsable(
+        regionBitmap: Bitmap,
+        pageIndex: Int,
+        dest: RectF,
+        normalizedRegion: RectF,
+        theme: String
+    ): Boolean {
+        if (!isMostlyWhite(regionBitmap)) return true
+
+        val baseWidth = dest.width().toInt().coerceIn(64, 3600)
+        val baseKey = "${renderGeneration}_${pageIndex}_${baseWidth}_$theme"
+        val preview = bmpCache[baseKey]?.takeUnless { it.isRecycled }
+            ?: bmpCache.entries.lastOrNull { (key, bitmap) ->
+                key.startsWith("${renderGeneration}_${pageIndex}_") &&
+                    key.endsWith("_$theme") && !bitmap.isRecycled
+            }?.value ?: return false
+
+        val sampleCount = 8
+        for (sampleY in 0 until sampleCount) {
+            val v = (sampleY + 0.5f) / sampleCount
+            val previewY = ((normalizedRegion.top + normalizedRegion.height() * v) *
+                preview.height).toInt().coerceIn(0, preview.height - 1)
+            val tileY = ((sampleY + 0.5f) / sampleCount * regionBitmap.height)
+                .toInt().coerceIn(0, regionBitmap.height - 1)
+            for (sampleX in 0 until sampleCount) {
+                val u = (sampleX + 0.5f) / sampleCount
+                val previewX = ((normalizedRegion.left + normalizedRegion.width() * u) *
+                    preview.width).toInt().coerceIn(0, preview.width - 1)
+                val tileX = ((sampleX + 0.5f) / sampleCount * regionBitmap.width)
+                    .toInt().coerceIn(0, regionBitmap.width - 1)
+                if (!isNearWhite(preview.getPixel(previewX, previewY)) ||
+                    !isNearWhite(regionBitmap.getPixel(tileX, tileY))
+                ) return false
+            }
+        }
+        return true
+    }
+
+    private fun isMostlyWhite(bitmap: Bitmap): Boolean {
+        val sampleCount = 16
+        for (sampleY in 0 until sampleCount) {
+            val y = ((sampleY + 0.5f) / sampleCount * bitmap.height)
+                .toInt().coerceIn(0, bitmap.height - 1)
+            for (sampleX in 0 until sampleCount) {
+                val x = ((sampleX + 0.5f) / sampleCount * bitmap.width)
+                    .toInt().coerceIn(0, bitmap.width - 1)
+                if (!isNearWhite(bitmap.getPixel(x, y))) return false
+            }
+        }
+        return true
+    }
+
+    private fun isNearWhite(color: Int): Boolean =
+        Color.red(color) >= 250 && Color.green(color) >= 250 && Color.blue(color) >= 250
 
     private fun requestRegionBitmapAsync(
         pageIndex: Int,
@@ -557,6 +618,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         while (cacheBytes > cacheBudgetBytes && bmpCache.size > 1) {
             val eldestKey = bmpCache.keys.firstOrNull() ?: break
             val evicted = bmpCache.remove(eldestKey) ?: break
+            regionTileValidation.remove(eldestKey)
             cacheBytes -= evicted.allocationByteCount.toLong()
             if (!evicted.isRecycled) evicted.recycle()
         }
@@ -721,6 +783,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         renderTasks.clear()
         val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
+        regionTileValidation.clear()
         cacheBytes = 0L
         pendingKeys.clear()
         toRecycle.forEach { if (!it.isRecycled) it.recycle() }
