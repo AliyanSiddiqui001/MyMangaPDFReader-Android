@@ -427,6 +427,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     }
 
     private fun drawCrispVisibleRegion(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
+        if (scaleFactor <= 1.05f) return
         if (abs(scaleFactor - crispZoomScale) > 0.001f ||
             abs(panX - crispPanX) > 0.5f || abs(panY - crispPanY) > 0.5f
         ) return
@@ -464,8 +465,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         val regionBitmap = bmpCache[regionKey]
         if (regionBitmap != null && !regionBitmap.isRecycled) {
             val isUsable = regionTileValidation[regionKey]
-                ?: isRegionTileUsable(regionBitmap, pageIndex, dest, normalized, theme)
-                    .also { regionTileValidation[regionKey] = it }
+                ?: hasVisibleContent(regionBitmap).also { regionTileValidation[regionKey] = it }
             if (isUsable) {
                 canvas.drawBitmap(regionBitmap, null, visible, previewPaint)
             }
@@ -481,56 +481,18 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
     }
 
-    private fun isRegionTileUsable(
-        regionBitmap: Bitmap,
-        pageIndex: Int,
-        dest: RectF,
-        normalizedRegion: RectF,
-        theme: String
-    ): Boolean {
-        if (!isMostlyWhite(regionBitmap)) return true
-
-        val baseWidth = dest.width().toInt().coerceIn(64, 3600)
-        val baseKey = "${renderGeneration}_${pageIndex}_${baseWidth}_$theme"
-        val preview = bmpCache[baseKey]?.takeUnless { it.isRecycled }
-            ?: bmpCache.entries.lastOrNull { (key, bitmap) ->
-                key.startsWith("${renderGeneration}_${pageIndex}_") &&
-                    key.endsWith("_$theme") && !bitmap.isRecycled
-            }?.value ?: return false
-
-        val sampleCount = 8
-        for (sampleY in 0 until sampleCount) {
-            val v = (sampleY + 0.5f) / sampleCount
-            val previewY = ((normalizedRegion.top + normalizedRegion.height() * v) *
-                preview.height).toInt().coerceIn(0, preview.height - 1)
-            val tileY = ((sampleY + 0.5f) / sampleCount * regionBitmap.height)
-                .toInt().coerceIn(0, regionBitmap.height - 1)
-            for (sampleX in 0 until sampleCount) {
-                val u = (sampleX + 0.5f) / sampleCount
-                val previewX = ((normalizedRegion.left + normalizedRegion.width() * u) *
-                    preview.width).toInt().coerceIn(0, preview.width - 1)
-                val tileX = ((sampleX + 0.5f) / sampleCount * regionBitmap.width)
-                    .toInt().coerceIn(0, regionBitmap.width - 1)
-                if (!isNearWhite(preview.getPixel(previewX, previewY)) ||
-                    !isNearWhite(regionBitmap.getPixel(tileX, tileY))
-                ) return false
-            }
-        }
-        return true
-    }
-
-    private fun isMostlyWhite(bitmap: Bitmap): Boolean {
-        val sampleCount = 16
+    private fun hasVisibleContent(bitmap: Bitmap): Boolean {
+        val sampleCount = 32
         for (sampleY in 0 until sampleCount) {
             val y = ((sampleY + 0.5f) / sampleCount * bitmap.height)
                 .toInt().coerceIn(0, bitmap.height - 1)
             for (sampleX in 0 until sampleCount) {
                 val x = ((sampleX + 0.5f) / sampleCount * bitmap.width)
                     .toInt().coerceIn(0, bitmap.width - 1)
-                if (!isNearWhite(bitmap.getPixel(x, y))) return false
+                if (!isNearWhite(bitmap.getPixel(x, y))) return true
             }
         }
-        return true
+        return false
     }
 
     private fun isNearWhite(color: Int): Boolean =

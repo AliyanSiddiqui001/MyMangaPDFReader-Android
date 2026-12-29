@@ -19,6 +19,10 @@ data class WordBox(val rect: RectF, val text: String)
 
 class PdfPageEngine(private val context: Context) {
 
+    private companion object {
+        const val MAX_MASTER_PIXELS = 6_000_000f
+    }
+
     private var pfd: ParcelFileDescriptor? = null
     private var fis: FileInputStream? = null
     private var doc: Document? = null
@@ -120,7 +124,7 @@ class PdfPageEngine(private val context: Context) {
 
     private fun getOrBuildMasterBitmap(pageIndex: Int, targetPhysWidth: Int): Bitmap? {
         val d = doc ?: return null
-        val desiredMasterW = maxOf(targetPhysWidth, 2600).coerceIn(600, 3800)
+        val desiredMasterW = (targetPhysWidth * 1.5f).toInt().coerceIn(600, 3800)
 
         val existing = cachedMasterBmp
         if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled &&
@@ -139,7 +143,11 @@ class PdfPageEngine(private val context: Context) {
             val bounds = loadedPage.bounds
             val pdfW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
             val pdfH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
-            val scale = minOf(desiredMasterW / pdfW, 5200f / pdfH)
+            val scale = minOf(
+                desiredMasterW / pdfW,
+                5200f / pdfH,
+                sqrt(MAX_MASTER_PIXELS / (pdfW * pdfH))
+            )
             val mw = ceil(pdfW * scale).toInt().coerceAtLeast(1)
             val mh = ceil(pdfH * scale).toInt().coerceAtLeast(1)
 
@@ -245,10 +253,10 @@ class PdfPageEngine(private val context: Context) {
                 val outputW = (targetWidth * outputScale).toInt().coerceAtLeast(1)
                 val outputH = (targetHeight * outputScale).toInt().coerceAtLeast(1)
                 val renderScale = minOf(
-                    1.5f,
+                    1.25f,
                     4096f / outputW,
                     4096f / outputH,
-                    sqrt(6_000_000f / (outputW.toFloat() * outputH))
+                    sqrt(5_000_000f / (outputW.toFloat() * outputH))
                 ).coerceAtLeast(1f)
                 val renderW = ceil(outputW * renderScale).toInt().coerceAtLeast(1)
                 val renderH = ceil(outputH * renderScale).toInt().coerceAtLeast(1)
