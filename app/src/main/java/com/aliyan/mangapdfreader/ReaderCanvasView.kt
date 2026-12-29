@@ -47,6 +47,8 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var regionGeneration = 0
     private var layoutRequestId = 0
     private var layoutTask: Future<*>? = null
+    private var scheduledPrefetchPage = -1
+    private var scheduledPrefetchTheme = "original"
 
     private var singlePageRect = RectF()
     private val proseSlots = mutableListOf<RectF>()
@@ -80,6 +82,14 @@ class ReaderCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
+    private val adjacentPrefetchRunnable = Runnable {
+        if (isAttachedToWindow && mode != "prose" && scaleFactor <= 1.05f &&
+            scheduledPrefetchPage == currentPage
+        ) {
+            prefetchAdjacentPages(scheduledPrefetchTheme)
+        }
+    }
+
     private val crispPaint = Paint().apply { isFilterBitmap = false }
     private val previewPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
@@ -107,6 +117,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX = detector.focusX - (detector.focusX - panX) * ratio
             panY = detector.focusY - (detector.focusY - panY) * ratio
             clampPan()
+            removeCallbacks(adjacentPrefetchRunnable)
             cancelObsoleteRegionRequests()
             scheduleCrispLanczosPass()
             invalidate()
@@ -142,6 +153,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             } else {
                 resetZoomAndPan()
             }
+            removeCallbacks(adjacentPrefetchRunnable)
             cancelObsoleteRegionRequests()
             clampPan()
             crispZoomScale = scaleFactor
@@ -159,6 +171,7 @@ class ReaderCanvasView @JvmOverloads constructor(
             panX -= distX
             panY -= distY
             clampPan()
+            removeCallbacks(adjacentPrefetchRunnable)
             cancelObsoleteRegionRequests()
             scheduleCrispLanczosPass()
             if (mode == "prose") updateCurrentProsePageFromScroll()
@@ -206,6 +219,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     fun setReadingMode(newMode: String) {
         if (mode == newMode) return
+        removeCallbacks(adjacentPrefetchRunnable)
         mode = newMode
         layoutRequestId++
         layoutTask?.cancel(true)
@@ -250,6 +264,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         if (total == 0) return
         val previousPage = currentPage
         currentPage = targetIndex.coerceIn(0, total - 1)
+        removeCallbacks(adjacentPrefetchRunnable)
         ReaderDiagnostics.record(
             "Page navigation from=$previousPage to=$currentPage mode=$mode total=$total"
         )
@@ -434,8 +449,15 @@ class ReaderCanvasView @JvmOverloads constructor(
         }
         drawCrispVisibleRegion(canvas, pageIndex, dest, theme)
         if (baseBmp != null && mode != "prose" && pageIndex == currentPage) {
-            prefetchAdjacentPages(theme)
+            scheduleAdjacentPrefetch(theme)
         }
+    }
+
+    private fun scheduleAdjacentPrefetch(theme: String) {
+        scheduledPrefetchPage = currentPage
+        scheduledPrefetchTheme = theme
+        removeCallbacks(adjacentPrefetchRunnable)
+        postDelayed(adjacentPrefetchRunnable, 1200L)
     }
 
     private fun drawCrispVisibleRegion(canvas: Canvas, pageIndex: Int, dest: RectF, theme: String) {
@@ -803,6 +825,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     private fun clearCache() {
         removeCallbacks(crispPassRunnable)
+        removeCallbacks(adjacentPrefetchRunnable)
         renderGeneration++
         regionGeneration++
         renderTasks.values.forEach { it.cancel(true) }

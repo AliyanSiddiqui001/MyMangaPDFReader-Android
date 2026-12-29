@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.Matrix
+import com.artifex.mupdf.fitz.PDFDocument
+import com.artifex.mupdf.fitz.PDFObject
+import com.artifex.mupdf.fitz.PDFPage
 import com.artifex.mupdf.fitz.SeekableInputStream
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import java.io.FileInputStream
@@ -120,6 +123,118 @@ class PdfPageEngine(private val context: Context) {
             } finally {
                 try { page?.destroy() } catch (_: Throwable) {}
             }
+        }
+    }
+
+    private fun findSingleImageRef(resources: PDFObject?, depth: Int = 0): PDFObject? {
+        if (resources == null || depth > 3) return null
+        val xObjects = resources.get("XObject") ?: return null
+        if (!xObjects.isDictionary) return null
+
+        var image: PDFObject? = null
+        var imageCount = 0
+        for (index in 0 until xObjects.size()) {
+            val resource = xObjects.get(index) ?: continue
+            when (resource.get("Subtype")?.asName()) {
+                "Image" -> {
+                    imageCount++
+                    image = resource
+                }
+                "Form" -> {
+                    val nested = findSingleImageRef(resource.get("Resources"), depth + 1)
+                    if (nested != null) {
+                        imageCount++
+                        image = nested
+                    }
+                }
+            }
+            if (imageCount > 1) return null
+        }
+        return image.takeIf { imageCount == 1 }
+    }
+
+    private fun extractSingleOpaquePageImageFallback(
+        pageIndex: Int,
+        expectedAspect: Float
+    ): Bitmap? {
+        val pdfDoc = doc as? PDFDocument ?: return null
+        var page: PDFPage? = null
+        var image: com.artifex.mupdf.fitz.Image? = null
+        var pixmap: com.artifex.mupdf.fitz.Pixmap? = null
+        return try {
+            val loadedPage = pdfDoc.loadPage(pageIndex) as? PDFPage ?: return null
+            page = loadedPage
+            val resources = loadedPage.getObject()?.get("Resources") ?: return null
+            val imageRef = findSingleImageRef(resources) ?: return null
+            val loadedImage = pdfDoc.loadImage(imageRef)
+            image = loadedImage
+            val loadedPixmap = loadedImage.toPixmap()
+            pixmap = loadedPixmap
+
+            val width = loadedPixmap.width
+            val height = loadedPixmap.height
+            val components = loadedPixmap.numberOfComponents
+            val hasAlpha = loadedPixmap.alpha
+            if (width < 100 || height < 100 || hasAlpha ||
+                (components != 1 && components != 3) ||
+                width.toLong() * height > MAX_MASTER_PIXELS.toLong()
+            ) return null
+
+            val imageAspect = width.toFloat() / height
+            if (kotlin.math.abs(imageAspect - expectedAspect) > expectedAspect * 0.01f) {
+                ReaderDiagnostics.record(
+                    "Embedded-image fallback rejected page=$pageIndex " +
+                        "imageAspect=$imageAspect pageAspect=$expectedAspect"
+                )
+                return null
+            }
+
+            val samples = loadedPixmap.samples
+            val stride = loadedPixmap.stride
+            if (stride < width * components || samples.size.toLong() < stride.toLong() * height) {
+                return null
+            }
+            val pixels = IntArray(Math.multiplyExact(width, height))
+            for (y in 0 until height) {
+                val srcRow = y * stride
+                val dstRow = y * width
+                for (x in 0 until width) {
+                    val offset = srcRow + x * components
+                    val red: Int
+                    val green: Int
+                    val blue: Int
+                    if (components == 1) {
+                        red = samples[offset].toInt() and 0xFF
+                        green = red
+                        blue = red
+                    } else {
+                        red = samples[offset].toInt() and 0xFF
+                        green = samples[offset + 1].toInt() and 0xFF
+                        blue = samples[offset + 2].toInt() and 0xFF
+                    }
+                    pixels[dstRow + x] =
+                        (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
+                }
+            }
+
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+            if (!hasVisibleContent(bitmap)) {
+                bitmap.recycle()
+                return null
+            }
+            ReaderDiagnostics.record(
+                "Embedded-image fallback recovered page=$pageIndex " +
+                    ReaderDiagnostics.bitmapSummary(bitmap)
+            )
+            bitmap
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception("Embedded-image fallback page=$pageIndex", t)
+            null
+        } finally {
+            try { pixmap?.destroy() } catch (_: Throwable) {}
+            try { image?.destroy() } catch (_: Throwable) {}
+            try { page?.destroy() } catch (_: Throwable) {}
         }
     }
 
@@ -252,7 +367,31 @@ class PdfPageEngine(private val context: Context) {
                                 "result=${directRender?.let { ReaderDiagnostics.bitmapSummary(it) } ?: "null"}"
                         )
                         directRender?.recycle()
-                        resized
+                        val embeddedImage =
+                            extractSingleOpaquePageImageFallback(pageIndex, aspect)
+                        if (embeddedImage != null) {
+                            val extractedResult = try {
+                                LanczosResampler.resize(embeddedImage, w, h)
+                            } catch (t: Throwable) {
+                                ReaderDiagnostics.exception(
+                                    "Resample embedded-image fallback page=$pageIndex",
+                                    t
+                                )
+                                null
+                            } finally {
+                                embeddedImage.recycle()
+                            }
+                            if (extractedResult != null) {
+                                resized.recycle()
+                                extractedResult
+                            } else resized
+                        } else {
+                            ReaderDiagnostics.record(
+                                "Embedded-image fallback unavailable page=$pageIndex; " +
+                                    "MuPDF and direct render were blank"
+                            )
+                            resized
+                        }
                     }
                 }
 
