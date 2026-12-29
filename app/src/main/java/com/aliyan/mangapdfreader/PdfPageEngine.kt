@@ -24,6 +24,7 @@ class PdfPageEngine(private val context: Context) {
 
     private companion object {
         const val MAX_MASTER_PIXELS = 6_000_000f
+        private const val EMBEDDED_SOURCE_CHECK_MAX_DIMENSION = 192
     }
 
     private var pfd: ParcelFileDescriptor? = null
@@ -36,6 +37,7 @@ class PdfPageEngine(private val context: Context) {
     private var cachedMasterRequestWidth = 0
     private var cachedMasterBmp: Bitmap? = null
     private var cachedMasterIsEmbeddedImage = false
+    private val rejectedEmbeddedSourcePages = mutableSetOf<Int>()
 
     @Volatile
     var pageCount: Int = 0
@@ -295,13 +297,14 @@ class PdfPageEngine(private val context: Context) {
             return existing
         }
 
-        if (preferEmbeddedImage) {
+        if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
             val embedded = extractSinglePageImage(
                 pageIndex,
                 getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f),
                 requirePageAspectMatch = true
             )
-            if (embedded != null) {
+            if (embedded != null && isEmbeddedSourceFullPage(pageIndex, embedded)) {
+                rejectedEmbeddedSourcePages.remove(pageIndex)
                 if (existing != null && existing !== embedded && !existing.isRecycled) {
                     existing.recycle()
                 }
@@ -315,11 +318,13 @@ class PdfPageEngine(private val context: Context) {
                 )
                 return embedded
             }
+            if (embedded != null && !embedded.isRecycled) embedded.recycle()
+            rejectedEmbeddedSourcePages.add(pageIndex)
             ReaderDiagnostics.record(
-                "Embedded source unavailable page=$pageIndex"
+                "Embedded source rejected page=$pageIndex; PDF page render required"
             )
-            if (!allowPdfRenderFallback) return null
         }
+        if (preferEmbeddedImage && !allowPdfRenderFallback) return null
 
         val startedAt = System.nanoTime()
         var page: com.artifex.mupdf.fitz.Page? = null
@@ -381,6 +386,82 @@ class PdfPageEngine(private val context: Context) {
             try { page?.destroy() } catch (_: Throwable) {}
             try { renderBmp?.recycle() } catch (_: Throwable) {}
             null
+        }
+    }
+
+    private fun isEmbeddedSourceFullPage(pageIndex: Int, source: Bitmap): Boolean {
+        val aspect = getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
+        val checkWidth: Int
+        val checkHeight: Int
+        if (aspect >= 1f) {
+            checkWidth = EMBEDDED_SOURCE_CHECK_MAX_DIMENSION
+            checkHeight = (checkWidth / aspect).toInt().coerceAtLeast(1)
+        } else {
+            checkHeight = EMBEDDED_SOURCE_CHECK_MAX_DIMENSION
+            checkWidth = (checkHeight * aspect).toInt().coerceAtLeast(1)
+        }
+
+        var imageCheck: Bitmap? = null
+        var pdfCheck: Bitmap? = null
+        return try {
+            imageCheck = LanczosResampler.resize(source, checkWidth, checkHeight)
+            pdfCheck = renderPageRegionBitmap(
+                pageIndex,
+                RectF(0f, 0f, 1f, 1f),
+                checkWidth,
+                checkHeight,
+                "original"
+            )
+            if (pdfCheck == null) {
+                ReaderDiagnostics.record(
+                    "Embedded source validation failed page=$pageIndex reason=PDF reference render unavailable"
+                )
+                return false
+            }
+
+            val pixelCount = Math.multiplyExact(checkWidth, checkHeight)
+            val imagePixels = IntArray(pixelCount)
+            val pdfPixels = IntArray(pixelCount)
+            imageCheck.getPixels(imagePixels, 0, checkWidth, 0, 0, checkWidth, checkHeight)
+            pdfCheck.getPixels(pdfPixels, 0, checkWidth, 0, 0, checkWidth, checkHeight)
+
+            var totalChannelDifference = 0L
+            var stronglyDifferentPixels = 0
+            for (index in imagePixels.indices) {
+                val imagePixel = imagePixels[index]
+                val pdfPixel = pdfPixels[index]
+                val redDifference = kotlin.math.abs(
+                    ((imagePixel ushr 16) and 0xFF) - ((pdfPixel ushr 16) and 0xFF)
+                )
+                val greenDifference = kotlin.math.abs(
+                    ((imagePixel ushr 8) and 0xFF) - ((pdfPixel ushr 8) and 0xFF)
+                )
+                val blueDifference = kotlin.math.abs(
+                    (imagePixel and 0xFF) - (pdfPixel and 0xFF)
+                )
+                totalChannelDifference += redDifference + greenDifference + blueDifference
+                if (maxOf(redDifference, greenDifference, blueDifference) > 32) {
+                    stronglyDifferentPixels++
+                }
+            }
+
+            val meanChannelDifference =
+                totalChannelDifference.toDouble() / (pixelCount.toDouble() * 3.0)
+            val strongDifferenceRatio =
+                stronglyDifferentPixels.toDouble() / pixelCount.toDouble()
+            val matches = meanChannelDifference <= 8.0 && strongDifferenceRatio <= 0.06
+            ReaderDiagnostics.record(
+                "Embedded source validation page=$pageIndex match=$matches " +
+                    "meanChannelDifference=${"%.2f".format(java.util.Locale.US, meanChannelDifference)} " +
+                    "strongDifferenceRatio=${"%.4f".format(java.util.Locale.US, strongDifferenceRatio)}"
+            )
+            matches
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception("Validate embedded page image page=$pageIndex", t)
+            false
+        } finally {
+            try { imageCheck?.recycle() } catch (_: Throwable) {}
+            try { pdfCheck?.recycle() } catch (_: Throwable) {}
         }
     }
     fun renderPageBitmap(
@@ -747,6 +828,7 @@ class PdfPageEngine(private val context: Context) {
     private fun closeInternal() {
         wordCache.clear()
         aspectCache.clear()
+        rejectedEmbeddedSourcePages.clear()
         val master = cachedMasterBmp
         cachedMasterBmp = null
         cachedMasterPage = -1
