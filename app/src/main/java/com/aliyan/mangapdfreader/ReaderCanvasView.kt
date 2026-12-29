@@ -209,7 +209,7 @@ class ReaderCanvasView @JvmOverloads constructor(
     fun onDocumentLoaded() {
         clearCache()
         layoutRequestId++
-        layoutTask?.cancel(true)
+        layoutTask?.cancel(false)
         clearSelection()
         currentPage = 0
         resetZoomAndPan()
@@ -222,7 +222,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         removeCallbacks(adjacentPrefetchRunnable)
         mode = newMode
         layoutRequestId++
-        layoutTask?.cancel(true)
+        layoutTask?.cancel(false)
         clearSelection()
         resetZoomAndPan()
         updateCanvasBackground()
@@ -299,7 +299,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
         if (mode != "prose") {
             layoutRequestId++
-            layoutTask?.cancel(true)
+            layoutTask?.cancel(false)
             val aspect = eng.getPageAspectRatio(currentPage)
             val vw = width * 0.98f
             val vh = height * 0.98f
@@ -321,14 +321,14 @@ class ReaderCanvasView @JvmOverloads constructor(
             val availableHeight = height
             proseSlots.clear()
             proseTotalHeight = 0f
-            layoutTask?.cancel(true)
+            layoutTask?.cancel(false)
             layoutTask = executor.submit {
                 val slots = ArrayList<RectF>(total)
                 val slotW = availableWidth * 0.94f
                 var y = 16f
                 val gap = 28f
                 for (i in 0 until total) {
-                    if (Thread.currentThread().isInterrupted) return@submit
+                    if (requestId != layoutRequestId) return@submit
                     val aspect = eng.getPageAspectRatio(i).coerceAtLeast(0.0001f)
                     val fitHeightSlotW = (availableHeight * 0.94f * aspect).coerceAtMost(slotW)
                     val pageSlotW = fitHeightSlotW.coerceAtLeast(64f)
@@ -828,7 +828,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         removeCallbacks(adjacentPrefetchRunnable)
         renderGeneration++
         regionGeneration++
-        renderTasks.values.forEach { it.cancel(true) }
+        renderTasks.values.forEach { it.cancel(false) }
         renderTasks.clear()
         val toRecycle = bmpCache.values.toList()
         bmpCache.clear()
@@ -843,7 +843,7 @@ class ReaderCanvasView @JvmOverloads constructor(
         regionGeneration++
         val obsoleteKeys = renderTasks.keys.filter { it.startsWith("region_") }
         obsoleteKeys.forEach { key ->
-            renderTasks.remove(key)?.cancel(true)
+            renderTasks.remove(key)?.cancel(false)
             pendingKeys.remove(key)
         }
     }
@@ -851,8 +851,8 @@ class ReaderCanvasView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         clearCache()
         layoutRequestId++
-        layoutTask?.cancel(true)
-        executor.shutdownNow()
+        layoutTask?.cancel(false)
+        executor.shutdown()
         super.onDetachedFromWindow()
     }
 

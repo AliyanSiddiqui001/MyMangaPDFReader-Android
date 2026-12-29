@@ -165,7 +165,12 @@ class PdfPageEngine(private val context: Context) {
             val loadedPage = pdfDoc.loadPage(pageIndex) as? PDFPage ?: return null
             page = loadedPage
             val resources = loadedPage.getObject()?.get("Resources") ?: return null
-            val imageRef = findSingleImageRef(resources) ?: return null
+            val imageRef = findSingleImageRef(resources) ?: run {
+                ReaderDiagnostics.record(
+                    "Embedded-image fallback found no unique image page=$pageIndex"
+                )
+                return null
+            }
             val loadedImage = pdfDoc.loadImage(imageRef)
             image = loadedImage
             val loadedPixmap = loadedImage.toPixmap()
@@ -175,23 +180,35 @@ class PdfPageEngine(private val context: Context) {
             val height = loadedPixmap.height
             val components = loadedPixmap.numberOfComponents
             val hasAlpha = loadedPixmap.alpha
-            if (width < 100 || height < 100 || hasAlpha ||
-                (components != 1 && components != 3) ||
+            if (width < 100 || height < 100 ||
                 width.toLong() * height > MAX_MASTER_PIXELS.toLong()
-            ) return null
-
-            val imageAspect = width.toFloat() / height
-            if (kotlin.math.abs(imageAspect - expectedAspect) > expectedAspect * 0.01f) {
+            ) {
                 ReaderDiagnostics.record(
-                    "Embedded-image fallback rejected page=$pageIndex " +
-                        "imageAspect=$imageAspect pageAspect=$expectedAspect"
+                    "Embedded-image fallback rejected dimensions page=$pageIndex " +
+                        "image=${width}x$height alpha=$hasAlpha components=$components"
                 )
                 return null
             }
 
+            val imageAspect = width.toFloat() / height
+            if (kotlin.math.abs(imageAspect - expectedAspect) > expectedAspect * 0.01f) {
+                ReaderDiagnostics.record(
+                    "Embedded-image fallback aspect differs page=$pageIndex " +
+                        "imageAspect=$imageAspect pageAspect=$expectedAspect"
+                )
+            }
+
             val samples = loadedPixmap.samples
             val stride = loadedPixmap.stride
-            if (stride < width * components || samples.size.toLong() < stride.toLong() * height) {
+            if (components !in 1..4 || hasAlpha && components != 2 && components != 4 ||
+                !hasAlpha && components != 1 && components != 3 ||
+                stride < width * components ||
+                samples.size.toLong() < stride.toLong() * height
+            ) {
+                ReaderDiagnostics.record(
+                    "Embedded-image fallback unsupported pixmap page=$pageIndex " +
+                        "components=$components alpha=$hasAlpha stride=$stride"
+                )
                 return null
             }
             val pixels = IntArray(Math.multiplyExact(width, height))
@@ -207,13 +224,25 @@ class PdfPageEngine(private val context: Context) {
                         red = samples[offset].toInt() and 0xFF
                         green = red
                         blue = red
+                    } else if (components == 2 && hasAlpha) {
+                        red = samples[offset].toInt() and 0xFF
+                        green = red
+                        blue = red
                     } else {
                         red = samples[offset].toInt() and 0xFF
                         green = samples[offset + 1].toInt() and 0xFF
                         blue = samples[offset + 2].toInt() and 0xFF
                     }
+                    val alpha = when {
+                        !hasAlpha -> 255
+                        components == 2 -> samples[offset + 1].toInt() and 0xFF
+                        else -> samples[offset + components - 1].toInt() and 0xFF
+                    }
+                    val outRed = (red * alpha + 255 * (255 - alpha) + 127) / 255
+                    val outGreen = (green * alpha + 255 * (255 - alpha) + 127) / 255
+                    val outBlue = (blue * alpha + 255 * (255 - alpha) + 127) / 255
                     pixels[dstRow + x] =
-                        (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
+                        (0xFF shl 24) or (outRed shl 16) or (outGreen shl 8) or outBlue
                 }
             }
 
