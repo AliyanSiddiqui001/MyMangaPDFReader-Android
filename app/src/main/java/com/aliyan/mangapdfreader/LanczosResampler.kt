@@ -108,15 +108,43 @@ object LanczosResampler {
     }
 
     fun resize(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
-        val targetW = dstW.coerceAtLeast(1)
-        val targetH = dstH.coerceAtLeast(1)
         val srcW = src.width
         val srcH = src.height
+        val targetW = dstW.coerceAtLeast(1)
+        val targetH = dstH.coerceAtLeast(1)
+
+        if (srcW == targetW && srcH == targetH) {
+            return src.copy(Bitmap.Config.ARGB_8888, false)
+        }
+
+        return resize(srcW, srcH, targetW, targetH) { row, pixels ->
+            synchronized(src) {
+                src.getPixels(pixels, 0, srcW, 0, row, srcW, 1)
+            }
+        }
+    }
+
+    fun resize(
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+        readSourceRow: (row: Int, pixels: IntArray) -> Unit
+    ): Bitmap {
+        require(srcW > 0 && srcH > 0)
+        val targetW = dstW.coerceAtLeast(1)
+        val targetH = dstH.coerceAtLeast(1)
         val horizontalScale = targetW.toDouble() / srcW.toDouble()
         val verticalScale = targetH.toDouble() / srcH.toDouble()
 
         if (srcW == targetW && srcH == targetH) {
-            return src.copy(Bitmap.Config.ARGB_8888, false)
+            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val rowPixels = IntArray(srcW)
+            for (row in 0 until srcH) {
+                readSourceRow(row, rowPixels)
+                out.setPixels(rowPixels, 0, targetW, 0, row, targetW, 1)
+            }
+            return out
         }
 
         // Pass 1: Horizontal Lanczos-3
@@ -127,7 +155,7 @@ object LanczosResampler {
         runParallelRows(srcH) { startY, endY ->
             val sourceRow = IntArray(srcW)
             for (y in startY until endY) {
-                src.getPixels(sourceRow, 0, srcW, 0, y, srcW, 1)
+                readSourceRow(y, sourceRow)
                 val dstRow = y * targetW
                 for (x in 0 until targetW) {
                     val start = hTable.starts[x]

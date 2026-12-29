@@ -28,6 +28,7 @@ class PdfPageEngine(private val context: Context) {
     private companion object {
         const val MAX_MASTER_PIXELS = 6_000_000f
         private const val MAX_EMBEDDED_IMAGE_PIXELS = 19_000_000L
+        private const val MAX_EMBEDDED_RASTER_BYTES = 64L * 1024 * 1024
         private const val MAX_EMBEDDED_JPEG_BYTES = 32 * 1024 * 1024
         private const val EMBEDDED_SOURCE_CHECK_MAX_DIMENSION = 192
     }
@@ -47,6 +48,20 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private class EmbeddedFlateSource(
+        val pageIndex: Int,
+        val width: Int,
+        val height: Int,
+        val components: Int,
+        val samples: ByteArray
+    ) {
+        var validated: Boolean = false
+
+        fun close() {
+            samples.fill(0)
+        }
+    }
+
     private var pfd: ParcelFileDescriptor? = null
     private var fis: FileInputStream? = null
     private var doc: Document? = null
@@ -58,6 +73,7 @@ class PdfPageEngine(private val context: Context) {
     private var cachedMasterBmp: Bitmap? = null
     private var cachedMasterIsEmbeddedImage = false
     private var embeddedJpegSource: EmbeddedJpegSource? = null
+    private var embeddedFlateSource: EmbeddedFlateSource? = null
     private val rejectedEmbeddedSourcePages = mutableSetOf<Int>()
 
     @Volatile
@@ -244,24 +260,65 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private fun getPdfFilterNames(imageRef: PDFObject): List<String>? {
+        val filter = imageRef.get("Filter") ?: return null
+        return try {
+            when {
+                filter.isName -> listOf(filter.asName())
+                filter.isArray -> {
+                    val names = mutableListOf<String>()
+                    for (index in 0 until filter.size()) {
+                        val name = filter.get(index)
+                        val filterName = try {
+                            if (name.isName) name.asName() else null
+                        } finally {
+                            name.destroy()
+                        }
+                        if (filterName == null) return null
+                        names.add(filterName)
+                    }
+                    names
+                }
+                else -> null
+            }
+        } finally {
+            try { filter.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun getPdfInteger(imageRef: PDFObject, key: String): Int? {
+        val value = imageRef.get(key) ?: return null
+        return try {
+            if (value.isInteger) value.asInteger() else null
+        } finally {
+            try { value.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun hasUnsupportedImageDecode(imageRef: PDFObject): Boolean =
+        hasPdfEntry(imageRef, "SMask") ||
+            hasPdfEntry(imageRef, "Mask") ||
+            hasPdfEntry(imageRef, "Decode") ||
+            imageRef.get("ImageMask")?.let { value ->
+                try { value.asBoolean() } finally { value.destroy() }
+            } == true
+
     private fun openEmbeddedJpegSource(pageIndex: Int): EmbeddedJpegSource? {
         embeddedJpegSource?.takeIf { it.pageIndex == pageIndex }?.let { return it }
         embeddedJpegSource?.close()
         embeddedJpegSource = null
+        if (embeddedFlateSource?.pageIndex != pageIndex) {
+            embeddedFlateSource?.close()
+            embeddedFlateSource = null
+        }
 
         val pdfDoc = doc as? PDFDocument ?: return null
         val imageRef = findPageImageRef(pageIndex) ?: return null
         var encodedBytes: ByteArray? = null
         var decoder: BitmapRegionDecoder? = null
         return try {
-            if (!imageRef.isStream ||
-                hasPdfEntry(imageRef, "SMask") ||
-                hasPdfEntry(imageRef, "Mask") ||
-                hasPdfEntry(imageRef, "Decode") ||
-                hasPdfEntry(imageRef, "DecodeParms") ||
-                imageRef.get("ImageMask")?.let { value ->
-                    try { value.asBoolean() } finally { value.destroy() }
-                } == true
+            if (!imageRef.isStream || hasUnsupportedImageDecode(imageRef) ||
+                hasPdfEntry(imageRef, "DecodeParms")
             ) {
                 ReaderDiagnostics.record(
                     "Embedded JPEG tile source unsupported page=$pageIndex reason=mask-or-decode"
@@ -282,15 +339,10 @@ class PdfPageEngine(private val context: Context) {
                 return null
             }
 
-            val filter = imageRef.get("Filter")
-            val filterName = try {
-                filter?.asName()
-            } finally {
-                try { filter?.destroy() } catch (_: Throwable) {}
-            }
-            if (filterName != "DCTDecode" && filterName != "DCT") {
+            val filterNames = getPdfFilterNames(imageRef)
+            if (filterNames != listOf("DCTDecode") && filterNames != listOf("DCT")) {
                 ReaderDiagnostics.record(
-                    "Embedded JPEG tile source unsupported page=$pageIndex filter=$filterName"
+                    "Embedded JPEG tile source unsupported page=$pageIndex filter=$filterNames"
                 )
                 return null
             }
@@ -351,6 +403,88 @@ class PdfPageEngine(private val context: Context) {
         } finally {
             try { decoder?.recycle() } catch (_: Throwable) {}
             encodedBytes?.fill(0)
+            try { imageRef.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun openEmbeddedFlateSource(pageIndex: Int): EmbeddedFlateSource? {
+        embeddedFlateSource?.takeIf { it.pageIndex == pageIndex }?.let { return it }
+        embeddedFlateSource?.close()
+        embeddedFlateSource = null
+        if (embeddedJpegSource?.pageIndex != pageIndex) {
+            embeddedJpegSource?.close()
+            embeddedJpegSource = null
+        }
+
+        val imageRef = findPageImageRef(pageIndex) ?: return null
+        var samples: ByteArray? = null
+        return try {
+            val filterNames = getPdfFilterNames(imageRef)
+            if (!imageRef.isStream || hasUnsupportedImageDecode(imageRef) ||
+                filterNames != listOf("FlateDecode") && filterNames != listOf("Fl")
+            ) return null
+
+            val colorSpace = imageRef.get("ColorSpace")
+            val colorSpaceName = try {
+                colorSpace?.asName()
+            } finally {
+                try { colorSpace?.destroy() } catch (_: Throwable) {}
+            }
+            val components = when (colorSpaceName) {
+                "DeviceGray" -> 1
+                "DeviceRGB" -> 3
+                else -> {
+                    ReaderDiagnostics.record(
+                        "Embedded Flate tile source unsupported page=$pageIndex " +
+                            "colorSpace=$colorSpaceName"
+                    )
+                    return null
+                }
+            }
+            val width = getPdfInteger(imageRef, "Width") ?: return null
+            val height = getPdfInteger(imageRef, "Height") ?: return null
+            val bitsPerComponent = getPdfInteger(imageRef, "BitsPerComponent") ?: return null
+            if (bitsPerComponent != 8 || width <= 0 || height <= 0) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate tile source unsupported page=$pageIndex " +
+                        "image=${width}x$height bits=$bitsPerComponent"
+                )
+                return null
+            }
+
+            val expectedBytes = width.toLong() * height * components
+            if (expectedBytes > MAX_EMBEDDED_RASTER_BYTES) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate tile source rejected page=$pageIndex " +
+                        "decodedBytes=$expectedBytes maxBytes=$MAX_EMBEDDED_RASTER_BYTES"
+                )
+                return null
+            }
+
+            val decodedSamples = imageRef.readStream()
+            samples = decodedSamples
+            if (decodedSamples.size.toLong() != expectedBytes) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate tile source rejected page=$pageIndex " +
+                        "decodedBytes=${decodedSamples.size} expectedBytes=$expectedBytes"
+                )
+                return null
+            }
+
+            val source =
+                EmbeddedFlateSource(pageIndex, width, height, components, decodedSamples)
+            samples = null
+            embeddedFlateSource = source
+            ReaderDiagnostics.record(
+                "Embedded Flate tile source ready page=$pageIndex size=${width}x$height " +
+                    "components=$components decodedBytes=${source.samples.size}"
+            )
+            source
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception("Open embedded Flate tile source page=$pageIndex", t)
+            null
+        } finally {
+            samples?.fill(0)
             try { imageRef.destroy() } catch (_: Throwable) {}
         }
     }
@@ -664,6 +798,45 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private fun validateEmbeddedFlateSource(source: EmbeddedFlateSource): Boolean {
+        val pageAspect = getPageAspectRatio(source.pageIndex).coerceAtLeast(0.0001f)
+        val sourceAspect = source.width.toFloat() / source.height
+        if (kotlin.math.abs(sourceAspect - pageAspect) > pageAspect * 0.002f) {
+            ReaderDiagnostics.record(
+                "Embedded Flate validation page=${source.pageIndex} match=false " +
+                    "reason=aspect source=$sourceAspect page=$pageAspect"
+            )
+            return false
+        }
+
+        val checkWidth: Int
+        val checkHeight: Int
+        if (pageAspect >= 1f) {
+            checkWidth = EMBEDDED_SOURCE_CHECK_MAX_DIMENSION
+            checkHeight = (checkWidth / pageAspect).toInt().coerceAtLeast(1)
+        } else {
+            checkHeight = EMBEDDED_SOURCE_CHECK_MAX_DIMENSION
+            checkWidth = (checkHeight * pageAspect).toInt().coerceAtLeast(1)
+        }
+
+        var imageCheck: Bitmap? = null
+        return try {
+            imageCheck = renderEmbeddedFlateRegion(
+                source, RectF(0f, 0f, 1f, 1f), checkWidth, checkHeight
+            ) ?: return false
+            imageBitmapMatchesPdfPage(source.pageIndex, imageCheck)
+                .also { source.validated = it }
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception(
+                "Validate embedded Flate page=${source.pageIndex}",
+                t
+            )
+            false
+        } finally {
+            try { imageCheck?.recycle() } catch (_: Throwable) {}
+        }
+    }
+
     private fun imageBitmapMatchesPdfPage(pageIndex: Int, imageBitmap: Bitmap): Boolean {
         val pdfBitmap = renderPageRegionBitmap(
             pageIndex,
@@ -784,6 +957,44 @@ class PdfPageEngine(private val context: Context) {
                         if (embeddedJpegSource === jpegSource) embeddedJpegSource = null
                         ReaderDiagnostics.record(
                             "Embedded JPEG source rejected page=$pageIndex; PDF page render required"
+                        )
+                    }
+                }
+
+                if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
+                    val flateSource = openEmbeddedFlateSource(pageIndex)
+                    if (flateSource != null) {
+                        val isValid = flateSource.validated ||
+                            validateEmbeddedFlateSource(flateSource)
+                        if (isValid) {
+                            val embeddedPage = renderEmbeddedFlateRegion(
+                                flateSource, RectF(0f, 0f, 1f, 1f), w, h
+                            )
+                            val previousMaster = cachedMasterBmp
+                            cachedMasterBmp = null
+                            cachedMasterPage = pageIndex
+                            cachedMasterRequestWidth = flateSource.width
+                            cachedMasterIsEmbeddedImage = true
+                            if (previousMaster != null && !previousMaster.isRecycled) {
+                                previousMaster.recycle()
+                            }
+                            ReaderDiagnostics.record(
+                                "Embedded source selected page=$pageIndex " +
+                                    "source=${flateSource.width}x${flateSource.height} decoder=flate-region"
+                            )
+                            ReaderDiagnostics.record(
+                                "Page render complete page=$pageIndex theme=$proseTheme " +
+                                    "bitmap=${ReaderDiagnostics.bitmapSummary(embeddedPage)} " +
+                                    "source=embedded-flate elapsedMs=${elapsedMs(startedAt)}"
+                            )
+                            return if (proseTheme == "original") embeddedPage
+                            else applyProseTheme(embeddedPage, proseTheme)
+                        }
+                        rejectedEmbeddedSourcePages.add(pageIndex)
+                        flateSource.close()
+                        if (embeddedFlateSource === flateSource) embeddedFlateSource = null
+                        ReaderDiagnostics.record(
+                            "Embedded Flate source rejected page=$pageIndex; PDF page render required"
                         )
                     }
                 }
@@ -916,6 +1127,46 @@ class PdfPageEngine(private val context: Context) {
         return sampleSize
     }
 
+    private fun renderEmbeddedFlateRegion(
+        source: EmbeddedFlateSource,
+        normalizedRegion: RectF,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Bitmap {
+        val left = (normalizedRegion.left.coerceIn(0f, 1f) * source.width)
+            .toInt().coerceIn(0, source.width - 1)
+        val top = (normalizedRegion.top.coerceIn(0f, 1f) * source.height)
+            .toInt().coerceIn(0, source.height - 1)
+        val right = ceil(normalizedRegion.right.coerceIn(0f, 1f) * source.width)
+            .toInt().coerceIn(left + 1, source.width)
+        val bottom = ceil(normalizedRegion.bottom.coerceIn(0f, 1f) * source.height)
+            .toInt().coerceIn(top + 1, source.height)
+        val regionWidth = right - left
+        val regionHeight = bottom - top
+        return LanczosResampler.resize(
+            regionWidth, regionHeight, targetWidth, targetHeight
+        ) { row, pixels ->
+            val sourceOffset = ((top + row) * source.width + left) * source.components
+            for (x in 0 until regionWidth) {
+                val offset = sourceOffset + x * source.components
+                val red: Int
+                val green: Int
+                val blue: Int
+                if (source.components == 1) {
+                    red = source.samples[offset].toInt() and 0xFF
+                    green = red
+                    blue = red
+                } else {
+                    red = source.samples[offset].toInt() and 0xFF
+                    green = source.samples[offset + 1].toInt() and 0xFF
+                    blue = source.samples[offset + 2].toInt() and 0xFF
+                }
+                pixels[x] =
+                    (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
+            }
+        }
+    }
+
     private fun hasVisibleContent(bitmap: Bitmap): Boolean {
         val samplesPerAxis = 64
         for (sampleY in 0 until samplesPerAxis) {
@@ -986,6 +1237,33 @@ class PdfPageEngine(private val context: Context) {
                             if (embeddedJpegSource === jpegSource) embeddedJpegSource = null
                             ReaderDiagnostics.record(
                                 "Embedded JPEG region unavailable page=$pageIndex; using PDF region render"
+                            )
+                        }
+                    }
+                    if (pageIndex !in rejectedEmbeddedSourcePages) {
+                        val flateSource = openEmbeddedFlateSource(pageIndex)
+                        if (flateSource != null) {
+                            val isValid = flateSource.validated ||
+                                validateEmbeddedFlateSource(flateSource)
+                            if (isValid) {
+                                val regionBitmap = renderEmbeddedFlateRegion(
+                                    flateSource,
+                                    normalizedRegion,
+                                    targetWidth,
+                                    targetHeight
+                                )
+                                ReaderDiagnostics.record(
+                                    "Embedded region complete page=$pageIndex " +
+                                        "source=${flateSource.width}x${flateSource.height} decoder=flate-region " +
+                                        "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
+                                )
+                                return regionBitmap
+                            }
+                            rejectedEmbeddedSourcePages.add(pageIndex)
+                            flateSource.close()
+                            if (embeddedFlateSource === flateSource) embeddedFlateSource = null
+                            ReaderDiagnostics.record(
+                                "Embedded Flate region unavailable page=$pageIndex; using PDF region render"
                             )
                         }
                     }
@@ -1207,6 +1485,8 @@ class PdfPageEngine(private val context: Context) {
         rejectedEmbeddedSourcePages.clear()
         embeddedJpegSource?.close()
         embeddedJpegSource = null
+        embeddedFlateSource?.close()
+        embeddedFlateSource = null
         val master = cachedMasterBmp
         cachedMasterBmp = null
         cachedMasterPage = -1
