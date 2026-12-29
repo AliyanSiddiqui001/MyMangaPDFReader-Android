@@ -22,6 +22,10 @@ object LanczosResampler {
         return (A * sin(pix) * sin(pix / A)) / (pix * pix)
     }
 
+    private inline fun clampToRange(value: Float, minimum: Int, maximum: Int): Float {
+        return value.coerceIn(minimum.toFloat(), maximum.toFloat())
+    }
+
     private class TapTable(
         val dstSize: Int,
         val starts: IntArray,
@@ -97,6 +101,8 @@ object LanczosResampler {
         val targetH = dstH.coerceAtLeast(1)
         val srcW = src.width
         val srcH = src.height
+        val horizontalScale = targetW.toDouble() / srcW.toDouble()
+        val verticalScale = targetH.toDouble() / srcH.toDouble()
 
         if (srcW == targetW && srcH == targetH) {
             return src.copy(Bitmap.Config.ARGB_8888, false)
@@ -118,6 +124,40 @@ object LanczosResampler {
                     val start = hTable.starts[x]
                     val count = hTable.counts[x]
                     val wBase = x * hMaxTaps
+                    val center = (x + 0.5) / horizontalScale - 0.5
+                    val footprintRadius = 0.5 / horizontalScale
+                    // Bound ringing without discarding ink covered by this output pixel.
+                    val rangeStart = minOf(
+                        floor(center).toInt(),
+                        floor(center - footprintRadius - 0.5).toInt() + 1
+                    ).coerceIn(0, srcW - 1)
+                    val rangeEnd = maxOf(
+                        floor(center).toInt() + 1,
+                        ceil(center + footprintRadius + 0.5).toInt() - 1
+                    ).coerceIn(0, srcW - 1)
+                    var minA = 255
+                    var minR = 255
+                    var minG = 255
+                    var minB = 255
+                    var maxA = 0
+                    var maxR = 0
+                    var maxG = 0
+                    var maxB = 0
+                    for (sampleX in rangeStart..rangeEnd) {
+                        val px = srcPixels[srcRow + sampleX]
+                        val a = (px ushr 24) and 0xFF
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        minA = minOf(minA, a)
+                        minR = minOf(minR, r)
+                        minG = minOf(minG, g)
+                        minB = minOf(minB, b)
+                        maxA = maxOf(maxA, a)
+                        maxR = maxOf(maxR, r)
+                        maxG = maxOf(maxG, g)
+                        maxB = maxOf(maxB, b)
+                    }
 
                     var aSum = 0f
                     var rSum = 0f
@@ -133,10 +173,10 @@ object LanczosResampler {
                         bSum += (px and 0xFF) * w
                     }
 
-                    val a = (aSum + 0.5f).toInt().coerceIn(0, 255)
-                    val r = (rSum + 0.5f).toInt().coerceIn(0, 255)
-                    val g = (gSum + 0.5f).toInt().coerceIn(0, 255)
-                    val b = (bSum + 0.5f).toInt().coerceIn(0, 255)
+                    val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
+                    val r = (clampToRange(rSum, minR, maxR) + 0.5f).toInt()
+                    val g = (clampToRange(gSum, minG, maxG) + 0.5f).toInt()
+                    val b = (clampToRange(bSum, minB, maxB) + 0.5f).toInt()
                     tempPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
@@ -153,8 +193,41 @@ object LanczosResampler {
                 val count = vTable.counts[y]
                 val wBase = y * vMaxTaps
                 val dstRow = y * targetW
+                val center = (y + 0.5) / verticalScale - 0.5
+                val footprintRadius = 0.5 / verticalScale
+                val rangeStart = minOf(
+                    floor(center).toInt(),
+                    floor(center - footprintRadius - 0.5).toInt() + 1
+                ).coerceIn(0, srcH - 1)
+                val rangeEnd = maxOf(
+                    floor(center).toInt() + 1,
+                    ceil(center + footprintRadius + 0.5).toInt() - 1
+                ).coerceIn(0, srcH - 1)
 
                 for (x in 0 until targetW) {
+                    var minA = 255
+                    var minR = 255
+                    var minG = 255
+                    var minB = 255
+                    var maxA = 0
+                    var maxR = 0
+                    var maxG = 0
+                    var maxB = 0
+                    for (sampleY in rangeStart..rangeEnd) {
+                        val px = tempPixels[sampleY * targetW + x]
+                        val a = (px ushr 24) and 0xFF
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        minA = minOf(minA, a)
+                        minR = minOf(minR, r)
+                        minG = minOf(minG, g)
+                        minB = minOf(minB, b)
+                        maxA = maxOf(maxA, a)
+                        maxR = maxOf(maxR, r)
+                        maxG = maxOf(maxG, g)
+                        maxB = maxOf(maxB, b)
+                    }
                     var aSum = 0f
                     var rSum = 0f
                     var gSum = 0f
@@ -169,10 +242,10 @@ object LanczosResampler {
                         bSum += (px and 0xFF) * w
                     }
 
-                    val a = (aSum + 0.5f).toInt().coerceIn(0, 255)
-                    val r = (rSum + 0.5f).toInt().coerceIn(0, 255)
-                    val g = (gSum + 0.5f).toInt().coerceIn(0, 255)
-                    val b = (bSum + 0.5f).toInt().coerceIn(0, 255)
+                    val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
+                    val r = (clampToRange(rSum, minR, maxR) + 0.5f).toInt()
+                    val g = (clampToRange(gSum, minG, maxG) + 0.5f).toInt()
+                    val b = (clampToRange(bSum, minB, maxB) + 0.5f).toInt()
                     dstPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
