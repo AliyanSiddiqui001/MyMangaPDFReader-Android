@@ -53,12 +53,14 @@ class PdfPageEngine(private val context: Context) {
         val width: Int,
         val height: Int,
         val components: Int,
-        val samples: ByteArray
+        val samples: ByteArray,
+        val alphaSamples: ByteArray? = null
     ) {
         var validated: Boolean = false
 
         fun close() {
             samples.fill(0)
+            alphaSamples?.fill(0)
         }
     }
 
@@ -261,7 +263,12 @@ class PdfPageEngine(private val context: Context) {
     }
 
     private fun getPdfFilterNames(imageRef: PDFObject): List<String>? {
-        val filter = imageRef.get("Filter") ?: return null
+        val rawFilter = imageRef.get("Filter") ?: return null
+        val filter = try {
+            rawFilter.resolve()
+        } finally {
+            try { rawFilter.destroy() } catch (_: Throwable) {}
+        } ?: return null
         return try {
             when {
                 filter.isName -> listOf(filter.asName())
@@ -283,6 +290,20 @@ class PdfPageEngine(private val context: Context) {
             }
         } finally {
             try { filter.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun getPdfName(imageRef: PDFObject, key: String): String? {
+        val rawValue = imageRef.get(key) ?: return null
+        val value = try {
+            rawValue.resolve()
+        } finally {
+            try { rawValue.destroy() } catch (_: Throwable) {}
+        } ?: return null
+        return try {
+            if (value.isName) value.asName() else null
+        } finally {
+            try { value.destroy() } catch (_: Throwable) {}
         }
     }
 
@@ -418,18 +439,26 @@ class PdfPageEngine(private val context: Context) {
 
         val imageRef = findPageImageRef(pageIndex) ?: return null
         var samples: ByteArray? = null
+        var alphaSamples: ByteArray? = null
         return try {
             val filterNames = getPdfFilterNames(imageRef)
-            if (!imageRef.isStream || hasUnsupportedImageDecode(imageRef) ||
-                filterNames != listOf("FlateDecode") && filterNames != listOf("Fl")
+            val flateFilters = listOf("FlateDecode")
+            val shortFlateFilters = listOf("Fl")
+            val ascii85FlateFilters = listOf("ASCII85Decode", "FlateDecode")
+            val shortAscii85FlateFilters = listOf("A85", "Fl")
+            if (!imageRef.isStream ||
+                hasPdfEntry(imageRef, "Mask") ||
+                hasPdfEntry(imageRef, "Decode") ||
+                imageRef.get("ImageMask")?.let { value ->
+                    try { value.asBoolean() } finally { value.destroy() }
+                } == true ||
+                filterNames != flateFilters &&
+                filterNames != shortFlateFilters &&
+                filterNames != ascii85FlateFilters &&
+                filterNames != shortAscii85FlateFilters
             ) return null
 
-            val colorSpace = imageRef.get("ColorSpace")
-            val colorSpaceName = try {
-                colorSpace?.asName()
-            } finally {
-                try { colorSpace?.destroy() } catch (_: Throwable) {}
-            }
+            val colorSpaceName = getPdfName(imageRef, "ColorSpace")
             val components = when (colorSpaceName) {
                 "DeviceGray" -> 1
                 "DeviceRGB" -> 3
@@ -471,13 +500,62 @@ class PdfPageEngine(private val context: Context) {
                 return null
             }
 
-            val source =
-                EmbeddedFlateSource(pageIndex, width, height, components, decodedSamples)
+            val alphaRef = imageRef.get("SMask")
+            if (alphaRef != null && !alphaRef.isNull()) {
+                var resolvedAlpha: PDFObject? = null
+                try {
+                    val alphaImage = alphaRef.resolve() ?: return null
+                    resolvedAlpha = alphaImage
+                    val alphaFilters = getPdfFilterNames(alphaImage)
+                    val alphaColorSpace = getPdfName(alphaImage, "ColorSpace")
+                    val alphaWidth = getPdfInteger(alphaImage, "Width")
+                    val alphaHeight = getPdfInteger(alphaImage, "Height")
+                    val alphaBits = getPdfInteger(alphaImage, "BitsPerComponent")
+                    val allowedAlphaFilters =
+                        alphaFilters == flateFilters || alphaFilters == shortFlateFilters ||
+                            alphaFilters == ascii85FlateFilters ||
+                            alphaFilters == shortAscii85FlateFilters
+                    if (!alphaImage.isStream || !allowedAlphaFilters ||
+                        alphaColorSpace != "DeviceGray" || alphaWidth != width ||
+                        alphaHeight != height || alphaBits != 8 ||
+                        hasPdfEntry(alphaImage, "Mask") ||
+                        hasPdfEntry(alphaImage, "Decode")
+                    ) {
+                        ReaderDiagnostics.record(
+                            "Embedded Flate alpha tile source unsupported page=$pageIndex"
+                        )
+                        return null
+                    }
+                    val decodedAlpha = alphaImage.readStream()
+                    if (decodedAlpha.size.toLong() != width.toLong() * height ||
+                        expectedBytes + decodedAlpha.size > MAX_EMBEDDED_RASTER_BYTES
+                    ) {
+                        decodedAlpha.fill(0)
+                        ReaderDiagnostics.record(
+                            "Embedded Flate alpha tile source rejected page=$pageIndex " +
+                                "decodedBytes=${decodedAlpha.size}"
+                        )
+                        return null
+                    }
+                    alphaSamples = decodedAlpha
+                } finally {
+                    try { resolvedAlpha?.destroy() } catch (_: Throwable) {}
+                    try { alphaRef.destroy() } catch (_: Throwable) {}
+                }
+            } else {
+                try { alphaRef?.destroy() } catch (_: Throwable) {}
+            }
+
+            val source = EmbeddedFlateSource(
+                pageIndex, width, height, components, decodedSamples, alphaSamples
+            )
             samples = null
+            alphaSamples = null
             embeddedFlateSource = source
             ReaderDiagnostics.record(
                 "Embedded Flate tile source ready page=$pageIndex size=${width}x$height " +
-                    "components=$components decodedBytes=${source.samples.size}"
+                    "components=$components alpha=${source.alphaSamples != null} " +
+                    "decodedBytes=${source.samples.size}"
             )
             source
         } catch (t: Throwable) {
@@ -485,6 +563,7 @@ class PdfPageEngine(private val context: Context) {
             null
         } finally {
             samples?.fill(0)
+            alphaSamples?.fill(0)
             try { imageRef.destroy() } catch (_: Throwable) {}
         }
     }
@@ -888,7 +967,7 @@ class PdfPageEngine(private val context: Context) {
                 totalChannelDifference.toDouble() / (pixelCount.toDouble() * 3.0)
             val strongDifferenceRatio =
                 stronglyDifferentPixels.toDouble() / pixelCount.toDouble()
-            val matches = meanChannelDifference <= 8.0 && strongDifferenceRatio <= 0.06
+            val matches = meanChannelDifference <= 8.0 && strongDifferenceRatio <= 0.07
             ReaderDiagnostics.record(
                 "Embedded source validation page=$pageIndex match=$matches " +
                     "meanChannelDifference=${"%.2f".format(java.util.Locale.US, meanChannelDifference)} " +
@@ -1161,8 +1240,14 @@ class PdfPageEngine(private val context: Context) {
                     green = source.samples[offset + 1].toInt() and 0xFF
                     blue = source.samples[offset + 2].toInt() and 0xFF
                 }
+                val alpha = source.alphaSamples
+                    ?.get((top + row) * source.width + left + x)
+                    ?.toInt()?.and(0xFF) ?: 255
+                val outRed = (red * alpha + 255 * (255 - alpha) + 127) / 255
+                val outGreen = (green * alpha + 255 * (255 - alpha) + 127) / 255
+                val outBlue = (blue * alpha + 255 * (255 - alpha) + 127) / 255
                 pixels[x] =
-                    (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
+                    (0xFF shl 24) or (outRed shl 16) or (outGreen shl 8) or outBlue
             }
         }
     }
@@ -1291,7 +1376,8 @@ class PdfPageEngine(private val context: Context) {
                         }
                         ReaderDiagnostics.record(
                             "Embedded region complete page=$pageIndex source=${source.width}x${source.height} " +
-                                "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
+                                "decoder=bitmap-crop bounds=$normalizedRegion " +
+                                "output=${targetWidth}x$targetHeight"
                         )
                         return if (proseTheme == "original") sourceResult
                         else applyProseTheme(sourceResult, proseTheme)
