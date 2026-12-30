@@ -72,10 +72,8 @@ class PdfPageEngine(private val context: Context) {
     private var cachedMasterPage = -1
     private var cachedMasterRequestWidth = 0
     private var cachedMasterBmp: Bitmap? = null
-    private var cachedMasterIsEmbeddedImage = false
     private var embeddedJpegSource: EmbeddedJpegSource? = null
     private var embeddedFlateSource: EmbeddedFlateSource? = null
-    private val rejectedEmbeddedSourcePages = mutableSetOf<Int>()
 
     @Volatile
     var pageCount: Int = 0
@@ -702,17 +700,14 @@ class PdfPageEngine(private val context: Context) {
 
     private fun getOrBuildMasterBitmap(
         pageIndex: Int,
-        targetPhysWidth: Int,
-        preferEmbeddedImage: Boolean,
-        allowPdfRenderFallback: Boolean = true
+        targetPhysWidth: Int
     ): Bitmap? {
         val d = doc ?: return null
         val desiredMasterW = (targetPhysWidth * 1.5f).toInt().coerceIn(600, 3800)
 
         val existing = cachedMasterBmp
         if (cachedMasterPage == pageIndex && existing != null && !existing.isRecycled &&
-            (if (preferEmbeddedImage) cachedMasterIsEmbeddedImage
-            else !cachedMasterIsEmbeddedImage && cachedMasterRequestWidth >= desiredMasterW)
+            cachedMasterRequestWidth >= desiredMasterW
         ) {
             ReaderDiagnostics.record(
                 "Master cache hit page=$pageIndex size=${existing.width}x${existing.height} " +
@@ -720,37 +715,6 @@ class PdfPageEngine(private val context: Context) {
             )
             return existing
         }
-
-        if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
-            val embedded = extractSinglePageImage(
-                pageIndex,
-                getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f),
-                allowBlankImage = true
-            )
-            if (embedded != null &&
-                isEmbeddedImagePageAspect(pageIndex, embedded.width, embedded.height)
-            ) {
-                rejectedEmbeddedSourcePages.remove(pageIndex)
-                if (existing != null && existing !== embedded && !existing.isRecycled) {
-                    existing.recycle()
-                }
-                cachedMasterPage = pageIndex
-                cachedMasterRequestWidth = embedded.width
-                cachedMasterBmp = embedded
-                cachedMasterIsEmbeddedImage = true
-                ReaderDiagnostics.record(
-                    "Embedded source selected page=$pageIndex bitmap=" +
-                        ReaderDiagnostics.bitmapSummary(embedded)
-                )
-                return embedded
-            }
-            if (embedded != null && !embedded.isRecycled) embedded.recycle()
-            rejectedEmbeddedSourcePages.add(pageIndex)
-            ReaderDiagnostics.record(
-                "Embedded source rejected page=$pageIndex; image mode will not render the PDF page"
-            )
-        }
-        if (preferEmbeddedImage && !allowPdfRenderFallback) return null
 
         val startedAt = System.nanoTime()
         var page: com.artifex.mupdf.fitz.Page? = null
@@ -795,7 +759,6 @@ class PdfPageEngine(private val context: Context) {
             cachedMasterPage = pageIndex
             cachedMasterRequestWidth = desiredMasterW
             cachedMasterBmp = validMaster
-            cachedMasterIsEmbeddedImage = false
             ReaderDiagnostics.record(
                 "Master render complete page=$pageIndex bitmap=" +
                     "${ReaderDiagnostics.bitmapSummary(validMaster)} " +
@@ -813,21 +776,6 @@ class PdfPageEngine(private val context: Context) {
             try { renderBmp?.recycle() } catch (_: Throwable) {}
             null
         }
-    }
-
-    private fun isEmbeddedImagePageAspect(
-        pageIndex: Int,
-        sourceWidth: Int,
-        sourceHeight: Int
-    ): Boolean {
-        val aspect = getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
-        val sourceAspect = sourceWidth.toFloat() / sourceHeight
-        val matches = kotlin.math.abs(sourceAspect - aspect) <= aspect * 0.002f
-        ReaderDiagnostics.record(
-            "Embedded source aspect check page=$pageIndex match=$matches " +
-                "source=${sourceWidth}x$sourceHeight sourceAspect=$sourceAspect pageAspect=$aspect"
-        )
-        return matches
     }
 
     private fun validateEmbeddedJpegSource(source: EmbeddedJpegSource): Boolean {
@@ -875,7 +823,7 @@ class PdfPageEngine(private val context: Context) {
                     w = (h * aspect).toInt().coerceAtLeast(64)
                 }
 
-                if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
+                if (preferEmbeddedImage) {
                     val jpegSource = openEmbeddedJpegSource(pageIndex)
                     if (jpegSource != null) {
                         val isValid = jpegSource.validated ||
@@ -889,7 +837,6 @@ class PdfPageEngine(private val context: Context) {
                                 cachedMasterBmp = null
                                 cachedMasterPage = pageIndex
                                 cachedMasterRequestWidth = jpegSource.width
-                                cachedMasterIsEmbeddedImage = true
                                 if (previousMaster != null && !previousMaster.isRecycled) {
                                     previousMaster.recycle()
                                 }
@@ -906,16 +853,15 @@ class PdfPageEngine(private val context: Context) {
                                 else applyProseTheme(embeddedPage, proseTheme)
                             }
                         }
-                        rejectedEmbeddedSourcePages.add(pageIndex)
                         jpegSource.close()
                         if (embeddedJpegSource === jpegSource) embeddedJpegSource = null
                         ReaderDiagnostics.record(
-                            "Embedded JPEG source rejected page=$pageIndex; trying embedded-image decode"
+                            "Embedded JPEG source rejected page=$pageIndex; trying Flate viewport decoder"
                         )
                     }
                 }
 
-                if (preferEmbeddedImage && pageIndex !in rejectedEmbeddedSourcePages) {
+                if (preferEmbeddedImage) {
                     val flateSource = openEmbeddedFlateSource(pageIndex)
                     if (flateSource != null) {
                         val isValid = flateSource.validated ||
@@ -928,7 +874,6 @@ class PdfPageEngine(private val context: Context) {
                             cachedMasterBmp = null
                             cachedMasterPage = pageIndex
                             cachedMasterRequestWidth = flateSource.width
-                            cachedMasterIsEmbeddedImage = true
                             if (previousMaster != null && !previousMaster.isRecycled) {
                                 previousMaster.recycle()
                             }
@@ -944,19 +889,23 @@ class PdfPageEngine(private val context: Context) {
                             return if (proseTheme == "original") embeddedPage
                             else applyProseTheme(embeddedPage, proseTheme)
                         }
-                        rejectedEmbeddedSourcePages.add(pageIndex)
                         flateSource.close()
                         if (embeddedFlateSource === flateSource) embeddedFlateSource = null
                         ReaderDiagnostics.record(
-                            "Embedded Flate source rejected page=$pageIndex; trying embedded-image decode"
+                            "Embedded Flate source rejected page=$pageIndex; full-image decode disabled"
                         )
                     }
                 }
 
-                val master = getOrBuildMasterBitmap(
-                    pageIndex, w, preferEmbeddedImage,
-                    allowPdfRenderFallback = !preferEmbeddedImage
-                ) ?: run {
+                if (preferEmbeddedImage) {
+                    ReaderDiagnostics.record(
+                        "Image-mode page unavailable page=$pageIndex " +
+                            "reason=no supported embedded viewport decoder"
+                    )
+                    return null
+                }
+
+                val master = getOrBuildMasterBitmap(pageIndex, w) ?: run {
                     ReaderDiagnostics.record("Page render has no master page=$pageIndex")
                     return null
                 }
@@ -1174,95 +1123,60 @@ class PdfPageEngine(private val context: Context) {
                     targetWidth <= 0 || targetHeight <= 0
                 ) return null
                 if (preferEmbeddedImage) {
-                    if (pageIndex !in rejectedEmbeddedSourcePages) {
-                        val jpegSource = openEmbeddedJpegSource(pageIndex)
-                        if (jpegSource != null) {
-                            val isValid = jpegSource.validated ||
-                                validateEmbeddedJpegSource(jpegSource)
-                            if (isValid) {
-                                val regionBitmap = renderEmbeddedJpegRegion(
-                                    jpegSource,
-                                    normalizedRegion,
-                                    targetWidth,
-                                    targetHeight
-                                )
-                                if (regionBitmap != null) {
-                                    ReaderDiagnostics.record(
-                                        "Embedded region complete page=$pageIndex " +
-                                            "source=${jpegSource.width}x${jpegSource.height} decoder=jpeg-region " +
-                                            "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
-                                    )
-                                    return regionBitmap
-                                }
-                            }
-                            rejectedEmbeddedSourcePages.add(pageIndex)
-                            jpegSource.close()
-                            if (embeddedJpegSource === jpegSource) embeddedJpegSource = null
-                            ReaderDiagnostics.record(
-                                "Embedded JPEG region unavailable page=$pageIndex"
+                    val jpegSource = openEmbeddedJpegSource(pageIndex)
+                    if (jpegSource != null) {
+                        val isValid = jpegSource.validated ||
+                            validateEmbeddedJpegSource(jpegSource)
+                        if (isValid) {
+                            val regionBitmap = renderEmbeddedJpegRegion(
+                                jpegSource,
+                                normalizedRegion,
+                                targetWidth,
+                                targetHeight
                             )
-                        }
-                    }
-                    if (pageIndex !in rejectedEmbeddedSourcePages) {
-                        val flateSource = openEmbeddedFlateSource(pageIndex)
-                        if (flateSource != null) {
-                            val isValid = flateSource.validated ||
-                                validateEmbeddedFlateSource(flateSource)
-                            if (isValid) {
-                                val regionBitmap = renderEmbeddedFlateRegion(
-                                    flateSource,
-                                    normalizedRegion,
-                                    targetWidth,
-                                    targetHeight
-                                )
+                            if (regionBitmap != null) {
                                 ReaderDiagnostics.record(
                                     "Embedded region complete page=$pageIndex " +
-                                        "source=${flateSource.width}x${flateSource.height} decoder=flate-region " +
+                                        "source=${jpegSource.width}x${jpegSource.height} decoder=jpeg-region " +
                                         "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
                                 )
                                 return regionBitmap
                             }
-                            rejectedEmbeddedSourcePages.add(pageIndex)
-                            flateSource.close()
-                            if (embeddedFlateSource === flateSource) embeddedFlateSource = null
-                            ReaderDiagnostics.record(
-                                "Embedded Flate region unavailable page=$pageIndex"
-                            )
                         }
-                    }
-                    val source = getOrBuildMasterBitmap(
-                        pageIndex, targetWidth, true, allowPdfRenderFallback = false
-                    )
-                    if (source != null && cachedMasterIsEmbeddedImage &&
-                        cachedMasterPage == pageIndex
-                    ) {
-                        val left = (normalizedRegion.left.coerceIn(0f, 1f) * source.width)
-                            .toInt().coerceIn(0, source.width - 1)
-                        val top = (normalizedRegion.top.coerceIn(0f, 1f) * source.height)
-                            .toInt().coerceIn(0, source.height - 1)
-                        val right = (normalizedRegion.right.coerceIn(0f, 1f) * source.width)
-                            .toInt().coerceIn(left + 1, source.width)
-                        val bottom = (normalizedRegion.bottom.coerceIn(0f, 1f) * source.height)
-                            .toInt().coerceIn(top + 1, source.height)
-                        val sourceCrop = Bitmap.createBitmap(
-                            source, left, top, right - left, bottom - top
-                        )
-                        val sourceResult = try {
-                            LanczosResampler.resize(sourceCrop, targetWidth, targetHeight)
-                        } finally {
-                            sourceCrop.recycle()
-                        }
+                        jpegSource.close()
+                        if (embeddedJpegSource === jpegSource) embeddedJpegSource = null
                         ReaderDiagnostics.record(
-                            "Embedded region complete page=$pageIndex source=${source.width}x${source.height} " +
-                                "decoder=bitmap-crop bounds=$normalizedRegion " +
-                                "output=${targetWidth}x$targetHeight"
+                            "Embedded JPEG region unavailable page=$pageIndex"
                         )
-                        return if (proseTheme == "original") sourceResult
-                        else applyProseTheme(sourceResult, proseTheme)
+                    }
+                    val flateSource = openEmbeddedFlateSource(pageIndex)
+                    if (flateSource != null) {
+                        val isValid = flateSource.validated ||
+                            validateEmbeddedFlateSource(flateSource)
+                        if (isValid) {
+                            val regionBitmap = renderEmbeddedFlateRegion(
+                                flateSource,
+                                normalizedRegion,
+                                targetWidth,
+                                targetHeight
+                            )
+                            ReaderDiagnostics.record(
+                                "Embedded region complete page=$pageIndex " +
+                                    "source=${flateSource.width}x${flateSource.height} decoder=flate-region " +
+                                    "bounds=$normalizedRegion output=${targetWidth}x$targetHeight"
+                            )
+                            return regionBitmap
+                        }
+                        flateSource.close()
+                        if (embeddedFlateSource === flateSource) embeddedFlateSource = null
+                        ReaderDiagnostics.record(
+                            "Embedded Flate region unavailable page=$pageIndex"
+                        )
                     }
                     ReaderDiagnostics.record(
                         "Embedded region unavailable page=$pageIndex " +
-                            "reason=no embedded source; PDF rendering disabled for image mode"
+                            "reason=no supported embedded viewport decoder; " +
+                            "full-image and PDF rendering are disabled for image mode"
                     )
                     return null
                 }
@@ -1448,7 +1362,6 @@ class PdfPageEngine(private val context: Context) {
     private fun closeInternal() {
         wordCache.clear()
         aspectCache.clear()
-        rejectedEmbeddedSourcePages.clear()
         embeddedJpegSource?.close()
         embeddedJpegSource = null
         embeddedFlateSource?.close()
@@ -1457,7 +1370,6 @@ class PdfPageEngine(private val context: Context) {
         cachedMasterBmp = null
         cachedMasterPage = -1
         cachedMasterRequestWidth = 0
-        cachedMasterIsEmbeddedImage = false
         if (master != null && !master.isRecycled) {
             master.recycle()
         }
