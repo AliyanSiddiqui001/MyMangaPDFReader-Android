@@ -1033,6 +1033,18 @@ class PdfPageEngine(private val context: Context) {
         return sampleSize
     }
 
+    private fun boundedViewportSize(width: Int, height: Int): Pair<Int, Int> {
+        val scale = minOf(
+            1f,
+            4096f / width.coerceAtLeast(1),
+            4096f / height.coerceAtLeast(1),
+            sqrt(4_000_000f / (width.toFloat().coerceAtLeast(1f) *
+                height.toFloat().coerceAtLeast(1f)))
+        )
+        return (width * scale).toInt().coerceAtLeast(1) to
+            (height * scale).toInt().coerceAtLeast(1)
+    }
+
     private fun renderEmbeddedFlateRegion(
         source: EmbeddedFlateSource,
         normalizedRegion: RectF,
@@ -1123,6 +1135,15 @@ class PdfPageEngine(private val context: Context) {
                     targetWidth <= 0 || targetHeight <= 0
                 ) return null
                 if (preferEmbeddedImage) {
+                    val (viewportWidth, viewportHeight) =
+                        boundedViewportSize(targetWidth, targetHeight)
+                    if (viewportWidth != targetWidth || viewportHeight != targetHeight) {
+                        ReaderDiagnostics.record(
+                            "Embedded viewport output capped page=$pageIndex " +
+                                "requested=${targetWidth}x$targetHeight " +
+                                "actual=${viewportWidth}x$viewportHeight"
+                        )
+                    }
                     val jpegSource = openEmbeddedJpegSource(pageIndex)
                     if (jpegSource != null) {
                         val isValid = jpegSource.validated ||
@@ -1131,8 +1152,8 @@ class PdfPageEngine(private val context: Context) {
                             val regionBitmap = renderEmbeddedJpegRegion(
                                 jpegSource,
                                 normalizedRegion,
-                                targetWidth,
-                                targetHeight
+                                viewportWidth,
+                                viewportHeight
                             )
                             if (regionBitmap != null) {
                                 ReaderDiagnostics.record(
@@ -1157,8 +1178,8 @@ class PdfPageEngine(private val context: Context) {
                             val regionBitmap = renderEmbeddedFlateRegion(
                                 flateSource,
                                 normalizedRegion,
-                                targetWidth,
-                                targetHeight
+                                viewportWidth,
+                                viewportHeight
                             )
                             ReaderDiagnostics.record(
                                 "Embedded region complete page=$pageIndex " +
@@ -1191,14 +1212,7 @@ class PdfPageEngine(private val context: Context) {
                 val bottom = normalizedRegion.bottom.coerceIn(top, 1f)
                 if (right <= left || bottom <= top) return null
 
-                val outputScale = minOf(
-                    1f,
-                    4096f / targetWidth.coerceAtLeast(1),
-                    4096f / targetHeight.coerceAtLeast(1),
-                    sqrt(4_000_000f / (targetWidth.toFloat().coerceAtLeast(1f) * targetHeight.coerceAtLeast(1)))
-                )
-                val outputW = (targetWidth * outputScale).toInt().coerceAtLeast(1)
-                val outputH = (targetHeight * outputScale).toInt().coerceAtLeast(1)
+                val (outputW, outputH) = boundedViewportSize(targetWidth, targetHeight)
                 val renderScale = minOf(
                     1.25f,
                     4096f / outputW,
