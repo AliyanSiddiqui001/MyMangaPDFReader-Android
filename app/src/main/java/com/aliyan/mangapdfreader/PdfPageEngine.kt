@@ -29,13 +29,15 @@ class PdfPageEngine(private val context: Context) {
         const val MAX_MASTER_PIXELS = 6_000_000f
         private const val MAX_EMBEDDED_IMAGE_PIXELS = 19_000_000L
         private const val MAX_EMBEDDED_RASTER_BYTES = 64L * 1024 * 1024
+        private const val MAX_EMBEDDED_MASK_BYTES = 32L * 1024 * 1024
         private const val MAX_EMBEDDED_JPEG_BYTES = 32 * 1024 * 1024
     }
 
     private class EmbeddedJpegSource(
         val pageIndex: Int,
         val encodedBytes: ByteArray,
-        val decoder: BitmapRegionDecoder
+        val decoder: BitmapRegionDecoder,
+        val alphaSamples: ByteArray?
     ) {
         val width: Int = decoder.width
         val height: Int = decoder.height
@@ -44,6 +46,7 @@ class PdfPageEngine(private val context: Context) {
         fun close() {
             try { decoder.recycle() } catch (_: Throwable) {}
             encodedBytes.fill(0)
+            alphaSamples?.fill(0)
         }
     }
 
@@ -313,13 +316,63 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
-    private fun hasUnsupportedImageDecode(imageRef: PDFObject): Boolean =
-        hasPdfEntry(imageRef, "SMask") ||
-            hasPdfEntry(imageRef, "Mask") ||
-            hasPdfEntry(imageRef, "Decode") ||
-            imageRef.get("ImageMask")?.let { value ->
-                try { value.asBoolean() } finally { value.destroy() }
-            } == true
+    private fun readEmbeddedGraySoftMask(
+        imageRef: PDFObject,
+        width: Int,
+        height: Int
+    ): ByteArray? {
+        val rawMask = imageRef.get("SMask") ?: return null
+        var mask: PDFObject? = null
+        return try {
+            mask = rawMask.resolve()
+            val resolvedMask = mask ?: return null
+            val filterNames = getPdfFilterNames(resolvedMask)
+            val supportedFilters = filterNames == listOf("FlateDecode") ||
+                filterNames == listOf("Fl") ||
+                filterNames == listOf("ASCII85Decode", "FlateDecode") ||
+                filterNames == listOf("A85", "Fl")
+            val colorSpace = getPdfName(resolvedMask, "ColorSpace")
+            val maskWidth = getPdfInteger(resolvedMask, "Width")
+            val maskHeight = getPdfInteger(resolvedMask, "Height")
+            val bitsPerComponent = getPdfInteger(resolvedMask, "BitsPerComponent")
+            if (!resolvedMask.isStream || !supportedFilters ||
+                colorSpace != "DeviceGray" && colorSpace != "G" ||
+                maskWidth != width || maskHeight != height ||
+                bitsPerComponent != 8 || hasPdfEntry(resolvedMask, "Mask") ||
+                hasPdfEntry(resolvedMask, "Decode") ||
+                hasPdfEntry(resolvedMask, "SMask") ||
+                hasPdfEntry(resolvedMask, "Matte")
+            ) {
+                ReaderDiagnostics.record("Embedded JPEG soft mask unsupported")
+                return null
+            }
+
+            val expectedBytes = width.toLong() * height
+            if (expectedBytes > MAX_EMBEDDED_MASK_BYTES) {
+                ReaderDiagnostics.record(
+                    "Embedded JPEG soft mask rejected decodedBytes=$expectedBytes " +
+                        "maxBytes=$MAX_EMBEDDED_MASK_BYTES"
+                )
+                return null
+            }
+            val samples = resolvedMask.readStream()
+            if (samples.size.toLong() != expectedBytes) {
+                samples.fill(0)
+                ReaderDiagnostics.record(
+                    "Embedded JPEG soft mask rejected decodedBytes=${samples.size} " +
+                        "expectedBytes=$expectedBytes"
+                )
+                return null
+            }
+            samples
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception("Read embedded JPEG soft mask", t)
+            null
+        } finally {
+            try { mask?.destroy() } catch (_: Throwable) {}
+            try { rawMask.destroy() } catch (_: Throwable) {}
+        }
+    }
 
     private fun openEmbeddedJpegSource(pageIndex: Int): EmbeddedJpegSource? {
         embeddedJpegSource?.takeIf { it.pageIndex == pageIndex }?.let { return it }
@@ -333,24 +386,23 @@ class PdfPageEngine(private val context: Context) {
         val pdfDoc = doc as? PDFDocument ?: return null
         val imageRef = findPageImageRef(pageIndex) ?: return null
         var encodedBytes: ByteArray? = null
+        var alphaSamples: ByteArray? = null
         var decoder: BitmapRegionDecoder? = null
         return try {
-            if (!imageRef.isStream || hasUnsupportedImageDecode(imageRef) ||
+            if (!imageRef.isStream || hasPdfEntry(imageRef, "Mask") ||
+                hasPdfEntry(imageRef, "Decode") ||
                 hasPdfEntry(imageRef, "DecodeParms")
             ) {
                 ReaderDiagnostics.record(
-                    "Embedded JPEG tile source unsupported page=$pageIndex reason=mask-or-decode"
+                    "Embedded JPEG tile source unsupported page=$pageIndex reason=mask-decode-or-parameters"
                 )
                 return null
             }
 
-            val colorSpace = imageRef.get("ColorSpace")
-            val colorSpaceName = try {
-                colorSpace?.asName()
-            } finally {
-                try { colorSpace?.destroy() } catch (_: Throwable) {}
-            }
-            if (colorSpaceName != "DeviceRGB" && colorSpaceName != "DeviceGray") {
+            val colorSpaceName = getPdfName(imageRef, "ColorSpace")
+            if (colorSpaceName != "DeviceRGB" && colorSpaceName != "DeviceGray" &&
+                colorSpaceName != "RGB" && colorSpaceName != "G"
+            ) {
                 ReaderDiagnostics.record(
                     "Embedded JPEG tile source unsupported page=$pageIndex colorSpace=$colorSpaceName"
                 )
@@ -404,15 +456,23 @@ class PdfPageEngine(private val context: Context) {
                 return null
             }
 
+            if (hasPdfEntry(imageRef, "SMask")) {
+                alphaSamples = readEmbeddedGraySoftMask(
+                    imageRef, regionDecoder.width, regionDecoder.height
+                ) ?: return null
+            }
             val sourceBytes = encodedBytes ?: return null
             val sourceDecoder = decoder ?: return null
-            val source = EmbeddedJpegSource(pageIndex, sourceBytes, sourceDecoder)
+            val source = EmbeddedJpegSource(
+                pageIndex, sourceBytes, sourceDecoder, alphaSamples
+            )
             encodedBytes = null
             decoder = null
+            alphaSamples = null
             embeddedJpegSource = source
             ReaderDiagnostics.record(
                 "Embedded JPEG tile source ready page=$pageIndex size=${source.width}x${source.height} " +
-                    "encodedBytes=${source.encodedBytes.size}"
+                    "encodedBytes=${source.encodedBytes.size} alpha=${source.alphaSamples != null}"
             )
             source
         } catch (t: Throwable) {
@@ -421,6 +481,7 @@ class PdfPageEngine(private val context: Context) {
         } finally {
             try { decoder?.recycle() } catch (_: Throwable) {}
             encodedBytes?.fill(0)
+            alphaSamples?.fill(0)
             try { imageRef.destroy() } catch (_: Throwable) {}
         }
     }
@@ -1009,9 +1070,30 @@ class PdfPageEngine(private val context: Context) {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inScaled = false
+            inMutable = source.alphaSamples != null
         }
         val decoded = source.decoder.decodeRegion(sourceRect, options) ?: return null
         return try {
+            source.alphaSamples?.let { alphaSamples ->
+                val rowPixels = IntArray(decoded.width)
+                for (y in 0 until decoded.height) {
+                    decoded.getPixels(rowPixels, 0, decoded.width, 0, y, decoded.width, 1)
+                    val sourceY = (top + (y + 0.5f) * sourceRect.height() / decoded.height)
+                        .toInt().coerceIn(top, bottom - 1)
+                    for (x in 0 until decoded.width) {
+                        val sourceX = (left + (x + 0.5f) * sourceRect.width() / decoded.width)
+                            .toInt().coerceIn(left, right - 1)
+                        val alpha = alphaSamples[sourceY * source.width + sourceX]
+                            .toInt() and 0xFF
+                        val pixel = rowPixels[x]
+                        val red = (((pixel ushr 16) and 0xFF) * alpha + 255 * (255 - alpha) + 127) / 255
+                        val green = (((pixel ushr 8) and 0xFF) * alpha + 255 * (255 - alpha) + 127) / 255
+                        val blue = ((pixel and 0xFF) * alpha + 255 * (255 - alpha) + 127) / 255
+                        rowPixels[x] = (0xFF shl 24) or (red shl 16) or (green shl 8) or blue
+                    }
+                    decoded.setPixels(rowPixels, 0, decoded.width, 0, y, decoded.width, 1)
+                }
+            }
             LanczosResampler.resize(decoded, targetWidth, targetHeight)
         } finally {
             decoded.recycle()
