@@ -518,8 +518,8 @@ class PdfPageEngine(private val context: Context) {
 
             val colorSpaceName = getPdfName(imageRef, "ColorSpace")
             val components = when (colorSpaceName) {
-                "DeviceGray" -> 1
-                "DeviceRGB" -> 3
+                "DeviceGray", "G" -> 1
+                "DeviceRGB", "RGB" -> 3
                 else -> {
                     ReaderDiagnostics.record(
                         "Embedded Flate tile source unsupported page=$pageIndex " +
@@ -574,7 +574,8 @@ class PdfPageEngine(private val context: Context) {
                             alphaFilters == ascii85FlateFilters ||
                             alphaFilters == shortAscii85FlateFilters
                     if (!alphaImage.isStream || !allowedAlphaFilters ||
-                        alphaColorSpace != "DeviceGray" || alphaWidth != width ||
+                        alphaColorSpace != "DeviceGray" && alphaColorSpace != "G" ||
+                        alphaWidth != width ||
                         alphaHeight != height || alphaBits != 8 ||
                         hasPdfEntry(alphaImage, "Mask") ||
                         hasPdfEntry(alphaImage, "Decode")
