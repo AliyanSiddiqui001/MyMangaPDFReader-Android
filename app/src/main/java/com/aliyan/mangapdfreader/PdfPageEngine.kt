@@ -348,6 +348,30 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private fun getPdfDecodeParameterInteger(imageRef: PDFObject, key: String): Int? {
+        var rawParameters: PDFObject? = null
+        var parameters: PDFObject? = null
+        var filterParameters: PDFObject? = null
+        return try {
+            rawParameters = imageRef.get("DecodeParms") ?: return null
+            parameters = rawParameters?.resolve() ?: return null
+            filterParameters = if (parameters?.isArray == true) {
+                if ((parameters?.size() ?: 0) == 0) null
+                else parameters?.get((parameters?.size() ?: 1) - 1)
+            } else {
+                parameters
+            }
+            if (filterParameters == null || filterParameters?.isNull() == true) null
+            else getPdfInteger(filterParameters!!, key)
+        } finally {
+            if (filterParameters !== parameters) {
+                try { filterParameters?.destroy() } catch (_: Throwable) {}
+            }
+            try { parameters?.destroy() } catch (_: Throwable) {}
+            try { rawParameters?.destroy() } catch (_: Throwable) {}
+        }
+    }
+
     private fun getFlateColorSpace(imageRef: PDFObject): FlateColorSpace? {
         var rawColorSpace: PDFObject? = null
         var colorSpace: PDFObject? = null
@@ -418,7 +442,8 @@ class PdfPageEngine(private val context: Context) {
         width: Int,
         height: Int,
         components: Int,
-        bitsPerComponent: Int
+        bitsPerComponent: Int,
+        preserveSampleValues: Boolean = false
     ): ByteArray? {
         if (width <= 0 || height <= 0 || components !in 1..3 ||
             width.toLong() * height > MAX_EMBEDDED_IMAGE_PIXELS ||
@@ -454,7 +479,9 @@ class PdfPageEngine(private val context: Context) {
                     bitOffset += bitsPerComponent
                     (packedSamples[byteOffset].toInt() ushr shift) and sampleMax
                 }
-                val scaled = if (bitsPerComponent == 16) {
+                val scaled = if (preserveSampleValues) {
+                    value
+                } else if (bitsPerComponent == 16) {
                     (value * 255L + 32767L) / 65535L
                 } else {
                     (value * 255 + sampleMax / 2) / sampleMax
@@ -463,6 +490,105 @@ class PdfPageEngine(private val context: Context) {
             }
         }
         return output
+    }
+
+    private fun applyPdfPredictor(
+        decoded: ByteArray,
+        width: Int,
+        height: Int,
+        components: Int,
+        bitsPerComponent: Int,
+        predictor: Int,
+        colors: Int,
+        columns: Int
+    ): ByteArray? {
+        if (predictor == 1) return decoded
+        if (width <= 0 || height <= 0 || components !in 1..3 ||
+            colors != components || columns != width ||
+            bitsPerComponent !in intArrayOf(1, 2, 4, 8, 16) ||
+            predictor != 2 && predictor !in 10..15
+        ) return null
+
+        val rowBytesLong =
+            (columns.toLong() * colors * bitsPerComponent + 7L) / 8L
+        if (rowBytesLong <= 0 || rowBytesLong * height > MAX_EMBEDDED_RASTER_BYTES ||
+            rowBytesLong > Int.MAX_VALUE
+        ) return null
+        val rowBytes = rowBytesLong.toInt()
+        val outputSize = rowBytesLong * height
+        val hasRowFilterByte = predictor == 15
+        val encodedRowBytes = rowBytes + if (hasRowFilterByte) 1 else 0
+        if (predictor == 2 &&
+            (bitsPerComponent != 8 || decoded.size.toLong() != outputSize)
+        ) return null
+        if (predictor in 10..15 &&
+            decoded.size.toLong() != encodedRowBytes.toLong() * height
+        ) return null
+        val output = ByteArray(outputSize.toInt())
+
+        if (predictor == 2) {
+            val bytesPerPixel = colors
+            for (row in 0 until height) {
+                val rowOffset = row * rowBytes
+                decoded.copyInto(output, rowOffset, rowOffset, rowOffset + bytesPerPixel)
+                for (column in bytesPerPixel until rowBytes) {
+                    val value = (decoded[rowOffset + column].toInt() and 0xFF) +
+                        (output[rowOffset + column - bytesPerPixel].toInt() and 0xFF)
+                    output[rowOffset + column] = value.toByte()
+                }
+            }
+            return output
+        }
+
+        val bytesPerPixel = ((colors * bitsPerComponent + 7) / 8).coerceAtLeast(1)
+        for (row in 0 until height) {
+            val encodedOffset = row * encodedRowBytes
+            val outputOffset = row * rowBytes
+            val filter = if (hasRowFilterByte) {
+                decoded[encodedOffset].toInt() and 0xFF
+            } else {
+                predictor - 10
+            }
+            if (filter !in 0..4) {
+                output.fill(0)
+                return null
+            }
+            val dataOffset = encodedOffset + if (hasRowFilterByte) 1 else 0
+            for (column in 0 until rowBytes) {
+                val raw = decoded[dataOffset + column].toInt() and 0xFF
+                val left = if (column >= bytesPerPixel) {
+                    output[outputOffset + column - bytesPerPixel].toInt() and 0xFF
+                } else 0
+                val up = if (row > 0) {
+                    output[outputOffset + column - rowBytes].toInt() and 0xFF
+                } else 0
+                val upperLeft = if (row > 0 && column >= bytesPerPixel) {
+                    output[outputOffset + column - rowBytes - bytesPerPixel]
+                        .toInt() and 0xFF
+                } else 0
+                val predictorValue = when (filter) {
+                    0 -> 0
+                    1 -> left
+                    2 -> up
+                    3 -> (left + up) / 2
+                    else -> paethPredictor(left, up, upperLeft)
+                }
+                output[outputOffset + column] = ((raw + predictorValue) and 0xFF).toByte()
+            }
+        }
+        return output
+    }
+
+    private fun paethPredictor(left: Int, up: Int, upperLeft: Int): Int {
+        val estimate = left + up - upperLeft
+        val leftDistance = kotlin.math.abs(estimate - left)
+        val upDistance = kotlin.math.abs(estimate - up)
+        val upperLeftDistance = kotlin.math.abs(estimate - upperLeft)
+        return when {
+            leftDistance <= upDistance && leftDistance <= upperLeftDistance -> left
+            upDistance <= upperLeftDistance -> up
+            else -> upperLeft
+        }
     }
 
     private fun expandIndexedSamples(
@@ -740,8 +866,43 @@ class PdfPageEngine(private val context: Context) {
             }
 
             val packedSamples = imageRef.readStream()
+            val predictorColors = getPdfDecodeParameterInteger(imageRef, "Colors")
+                ?: 1
+            val predictorColumns = getPdfDecodeParameterInteger(imageRef, "Columns")
+                ?: 1
+            val predictorBits = getPdfDecodeParameterInteger(imageRef, "BitsPerComponent")
+                ?: 8
+            val predictorSamples = if (predictor == 1 || predictorBits == bitsPerComponent) {
+                applyPdfPredictor(
+                    packedSamples,
+                    width,
+                    height,
+                    inputComponents,
+                    bitsPerComponent,
+                    predictor ?: -1,
+                    predictorColors,
+                    predictorColumns
+                )
+            } else {
+                null
+            }
+            if (predictorSamples == null) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate predictor rejected page=$pageIndex " +
+                        "predictor=$predictor colors=$predictorColors columns=$predictorColumns " +
+                        "bits=$predictorBits image=${width}x$height"
+                )
+                packedSamples.fill(0)
+                return null
+            }
+            if (predictorSamples !== packedSamples) packedSamples.fill(0)
             val unpackedSamples = unpackPdfSamples(
-                packedSamples, width, height, inputComponents, bitsPerComponent
+                predictorSamples,
+                width,
+                height,
+                inputComponents,
+                bitsPerComponent,
+                preserveSampleValues = isIndexed
             )
             if (unpackedSamples == null) {
                 val rowBytes =
@@ -749,12 +910,12 @@ class PdfPageEngine(private val context: Context) {
                 ReaderDiagnostics.record(
                     "Embedded Flate tile source rejected page=$pageIndex " +
                         "filters=$filterNames predictor=$predictor bits=$bitsPerComponent decodedBytes=" +
-                        "${packedSamples.size} expectedDecodedBytes=${rowBytes * height}"
+                        "${predictorSamples.size} expectedDecodedBytes=${rowBytes * height}"
                 )
-                packedSamples.fill(0)
+                predictorSamples.fill(0)
                 return null
             }
-            if (unpackedSamples !== packedSamples) packedSamples.fill(0)
+            if (unpackedSamples !== predictorSamples) predictorSamples.fill(0)
             val palette = colorSpace.palette
             val expandedSamples = if (palette != null) {
                 expandIndexedSamples(
@@ -765,10 +926,16 @@ class PdfPageEngine(private val context: Context) {
             }
             colorSpace.palette?.fill(0)
             if (expandedSamples == null) {
+                val paletteEntries = palette?.size?.div(colorSpace.components) ?: 0
+                val firstInvalidIndex = unpackedSamples.firstOrNull {
+                    (it.toInt() and 0xFF) >= paletteEntries
+                }?.toInt()?.and(0xFF)
                 unpackedSamples.fill(0)
                 ReaderDiagnostics.record(
                     "Embedded Flate indexed tile source rejected page=$pageIndex " +
-                        "invalidPaletteIndex=true"
+                        "invalidPaletteIndex=true firstInvalidIndex=$firstInvalidIndex " +
+                        "paletteEntries=$paletteEntries " +
+                        "bits=$bitsPerComponent predictor=$predictor"
                 )
                 return null
             }
@@ -817,18 +984,45 @@ class PdfPageEngine(private val context: Context) {
                         return null
                     }
                     val packedAlpha = alphaImage.readStream()
-                    val decodedAlpha = unpackPdfSamples(
-                        packedAlpha, width, height, 1, alphaBits
-                    )
+                    val alphaPredictor = getPdfPredictor(alphaImage)
+                    val alphaPredictorColors =
+                        getPdfDecodeParameterInteger(alphaImage, "Colors") ?: 1
+                    val alphaPredictorColumns =
+                        getPdfDecodeParameterInteger(alphaImage, "Columns") ?: 1
+                    val alphaPredictorBits =
+                        getPdfDecodeParameterInteger(alphaImage, "BitsPerComponent") ?: 8
+                    val predictedAlpha = if (alphaPredictor == 1 ||
+                        alphaPredictorBits == alphaBits
+                    ) {
+                        applyPdfPredictor(
+                            packedAlpha,
+                            width,
+                            height,
+                            1,
+                            alphaBits,
+                            alphaPredictor ?: -1,
+                            alphaPredictorColors,
+                            alphaPredictorColumns
+                        )
+                    } else {
+                        null
+                    }
+                    if (predictedAlpha !== packedAlpha) packedAlpha.fill(0)
+                    val decodedAlpha = predictedAlpha?.let {
+                        unpackPdfSamples(it, width, height, 1, alphaBits)
+                    }
+                    if (predictedAlpha != null && decodedAlpha !== predictedAlpha) {
+                        predictedAlpha.fill(0)
+                    }
                     if (decodedAlpha == null ||
                         samples!!.size.toLong() + decodedAlpha.size >
                         MAX_EMBEDDED_RASTER_BYTES
                     ) {
-                        packedAlpha.fill(0)
+                        if (predictedAlpha === packedAlpha) packedAlpha.fill(0)
                         decodedAlpha?.fill(0)
                         ReaderDiagnostics.record(
                             "Embedded Flate alpha tile source rejected page=$pageIndex " +
-                                "decodedBytes=${packedAlpha.size}"
+                                "predictor=$alphaPredictor decodedBytes=${packedAlpha.size}"
                         )
                         return null
                     }
