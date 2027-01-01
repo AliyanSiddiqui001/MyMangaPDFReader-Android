@@ -67,6 +67,11 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private data class FlateColorSpace(
+        val components: Int,
+        val palette: ByteArray? = null
+    )
+
     private var pfd: ParcelFileDescriptor? = null
     private var fis: FileInputStream? = null
     private var doc: Document? = null
@@ -317,6 +322,172 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    private fun getPdfPredictor(imageRef: PDFObject): Int? {
+        var rawParameters: PDFObject? = null
+        var parameters: PDFObject? = null
+        var filterParameters: PDFObject? = null
+        return try {
+            rawParameters = imageRef.get("DecodeParms") ?: return 1
+            parameters = rawParameters?.resolve() ?: return 1
+            filterParameters = if (parameters?.isArray == true) {
+                if ((parameters?.size() ?: 0) == 0) null
+                else parameters?.get((parameters?.size() ?: 1) - 1)
+            } else {
+                parameters
+            }
+            if (filterParameters == null || filterParameters?.isNull() == true) 1
+            else getPdfInteger(filterParameters!!, "Predictor") ?: 1
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (filterParameters !== parameters) {
+                try { filterParameters?.destroy() } catch (_: Throwable) {}
+            }
+            try { parameters?.destroy() } catch (_: Throwable) {}
+            try { rawParameters?.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun getFlateColorSpace(imageRef: PDFObject): FlateColorSpace? {
+        var rawColorSpace: PDFObject? = null
+        var colorSpace: PDFObject? = null
+        var kind: PDFObject? = null
+        var base: PDFObject? = null
+        var highValue: PDFObject? = null
+        var lookup: PDFObject? = null
+        var resolvedLookup: PDFObject? = null
+        var lookupBytes: ByteArray? = null
+        return try {
+            rawColorSpace = imageRef.get("ColorSpace") ?: return null
+            colorSpace = rawColorSpace?.resolve() ?: return null
+            if (colorSpace?.isName == true) {
+                return when (colorSpace?.asName()) {
+                    "DeviceGray", "G" -> FlateColorSpace(1)
+                    "DeviceRGB", "RGB" -> FlateColorSpace(3)
+                    else -> null
+                }
+            }
+            if (colorSpace?.isArray != true || (colorSpace?.size() ?: 0) < 4) {
+                return null
+            }
+
+            kind = colorSpace?.get(0)
+            if (kind?.asName() != "Indexed" && kind?.asName() != "I") return null
+            base = colorSpace?.get(1)
+            val baseComponents = when (base?.asName()) {
+                "DeviceGray", "G" -> 1
+                "DeviceRGB", "RGB" -> 3
+                else -> return null
+            }
+            highValue = colorSpace?.get(2)
+            if (highValue?.isInteger != true) return null
+            val maxIndex = highValue?.asInteger() ?: return null
+            if (maxIndex !in 0..255) return null
+
+            lookup = colorSpace?.get(3)
+            resolvedLookup = lookup?.resolve() ?: return null
+            lookupBytes = when {
+                resolvedLookup?.isString == true -> resolvedLookup?.asByteString()
+                resolvedLookup?.isStream == true -> resolvedLookup?.readStream()
+                else -> null
+            } ?: return null
+            val requiredLookupBytes = (maxIndex + 1) * baseComponents
+            if (lookupBytes!!.size < requiredLookupBytes) return null
+
+            FlateColorSpace(
+                baseComponents,
+                lookupBytes!!.copyOf(requiredLookupBytes)
+            )
+        } catch (t: Throwable) {
+            ReaderDiagnostics.exception("Read embedded Flate color space", t)
+            null
+        } finally {
+            lookupBytes?.fill(0)
+            try { resolvedLookup?.destroy() } catch (_: Throwable) {}
+            try { lookup?.destroy() } catch (_: Throwable) {}
+            try { highValue?.destroy() } catch (_: Throwable) {}
+            try { base?.destroy() } catch (_: Throwable) {}
+            try { kind?.destroy() } catch (_: Throwable) {}
+            try { colorSpace?.destroy() } catch (_: Throwable) {}
+            try { rawColorSpace?.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun unpackPdfSamples(
+        packedSamples: ByteArray,
+        width: Int,
+        height: Int,
+        components: Int,
+        bitsPerComponent: Int
+    ): ByteArray? {
+        if (width <= 0 || height <= 0 || components !in 1..3 ||
+            width.toLong() * height > MAX_EMBEDDED_IMAGE_PIXELS ||
+            bitsPerComponent !in intArrayOf(1, 2, 4, 8, 16)
+        ) return null
+
+        val rowBits = width.toLong() * components * bitsPerComponent
+        val rowBytes = (rowBits + 7L) / 8L
+        val packedSize = rowBytes * height
+        val outputSize = width.toLong() * height * components
+        if (packedSize != packedSamples.size.toLong() ||
+            outputSize > MAX_EMBEDDED_RASTER_BYTES ||
+            outputSize > Int.MAX_VALUE
+        ) return null
+
+        if (bitsPerComponent == 8) return packedSamples
+
+        val output = ByteArray(outputSize.toInt())
+        val sampleMax = (1 shl bitsPerComponent) - 1
+        var outOffset = 0
+        for (y in 0 until height) {
+            val rowStart = (y.toLong() * rowBytes).toInt()
+            var bitOffset = 0
+            for (sample in 0 until width * components) {
+                val value = if (bitsPerComponent == 16) {
+                    val byteOffset = rowStart + bitOffset / 8
+                    bitOffset += 16
+                    ((packedSamples[byteOffset].toInt() and 0xFF) shl 8) or
+                        (packedSamples[byteOffset + 1].toInt() and 0xFF)
+                } else {
+                    val byteOffset = rowStart + bitOffset / 8
+                    val shift = 8 - bitsPerComponent - bitOffset % 8
+                    bitOffset += bitsPerComponent
+                    (packedSamples[byteOffset].toInt() ushr shift) and sampleMax
+                }
+                val scaled = if (bitsPerComponent == 16) {
+                    (value * 255L + 32767L) / 65535L
+                } else {
+                    (value * 255 + sampleMax / 2) / sampleMax
+                }
+                output[outOffset++] = scaled.toByte()
+            }
+        }
+        return output
+    }
+
+    private fun expandIndexedSamples(
+        indices: ByteArray,
+        palette: ByteArray,
+        components: Int
+    ): ByteArray? {
+        val outputSize = indices.size.toLong() * components
+        if (components !in 1..3 || outputSize > MAX_EMBEDDED_RASTER_BYTES ||
+            outputSize > Int.MAX_VALUE
+        ) return null
+        val output = ByteArray(outputSize.toInt())
+        for (index in indices.indices) {
+            val paletteOffset = (indices[index].toInt() and 0xFF) * components
+            if (paletteOffset + components > palette.size) {
+                output.fill(0)
+                return null
+            }
+            for (component in 0 until components) {
+                output[index * components + component] = palette[paletteOffset + component]
+            }
+        }
+        return output
+    }
+
     private fun readEmbeddedGraySoftMask(
         imageRef: PDFObject,
         width: Int,
@@ -411,6 +582,7 @@ class PdfPageEngine(private val context: Context) {
             }
 
             val filterNames = getPdfFilterNames(imageRef)
+            val predictor = getPdfPredictor(imageRef)
             if (filterNames != listOf("DCTDecode") && filterNames != listOf("DCT")) {
                 ReaderDiagnostics.record(
                     "Embedded JPEG tile source unsupported page=$pageIndex filter=$filterNames"
@@ -499,65 +671,108 @@ class PdfPageEngine(private val context: Context) {
         val imageRef = findPageImageRef(pageIndex) ?: return null
         var samples: ByteArray? = null
         var alphaSamples: ByteArray? = null
+        var parsedColorSpace: FlateColorSpace? = null
         return try {
             val filterNames = getPdfFilterNames(imageRef)
             val flateFilters = listOf("FlateDecode")
             val shortFlateFilters = listOf("Fl")
             val ascii85FlateFilters = listOf("ASCII85Decode", "FlateDecode")
             val shortAscii85FlateFilters = listOf("A85", "Fl")
-            if (!imageRef.isStream ||
+            val allowedFilters = filterNames == flateFilters ||
+                filterNames == shortFlateFilters ||
+                filterNames == ascii85FlateFilters ||
+                filterNames == shortAscii85FlateFilters
+            val imageMask = imageRef.get("ImageMask")
+            val isImageMask = try {
+                imageMask?.asBoolean() == true
+            } finally {
+                try { imageMask?.destroy() } catch (_: Throwable) {}
+            }
+            if (!imageRef.isStream || !allowedFilters ||
                 hasPdfEntry(imageRef, "Mask") ||
                 hasPdfEntry(imageRef, "Decode") ||
-                imageRef.get("ImageMask")?.let { value ->
-                    try { value.asBoolean() } finally { value.destroy() }
-                } == true ||
-                filterNames != flateFilters &&
-                filterNames != shortFlateFilters &&
-                filterNames != ascii85FlateFilters &&
-                filterNames != shortAscii85FlateFilters
-            ) return null
-
-            val colorSpaceName = getPdfName(imageRef, "ColorSpace")
-            val components = when (colorSpaceName) {
-                "DeviceGray", "G" -> 1
-                "DeviceRGB", "RGB" -> 3
-                else -> {
-                    ReaderDiagnostics.record(
-                        "Embedded Flate tile source unsupported page=$pageIndex " +
-                            "colorSpace=$colorSpaceName"
-                    )
-                    return null
-                }
+                hasPdfEntry(imageRef, "Matte") ||
+                isImageMask
+            ) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate tile source unsupported page=$pageIndex " +
+                        "filters=$filterNames mask=${hasPdfEntry(imageRef, "Mask")} " +
+                        "decode=${hasPdfEntry(imageRef, "Decode")} imageMask=$isImageMask"
+                )
+                return null
             }
+
+            val colorSpace = getFlateColorSpace(imageRef)
+            if (colorSpace == null) {
+                ReaderDiagnostics.record(
+                    "Embedded Flate tile source unsupported page=$pageIndex " +
+                        "colorSpace=${getPdfName(imageRef, "ColorSpace") ?: "array-or-unknown"}"
+                )
+                return null
+            }
+            parsedColorSpace = colorSpace
+            val isIndexed = colorSpace.palette != null
+            val inputComponents = if (isIndexed) 1 else colorSpace.components
             val width = getPdfInteger(imageRef, "Width") ?: return null
             val height = getPdfInteger(imageRef, "Height") ?: return null
             val bitsPerComponent = getPdfInteger(imageRef, "BitsPerComponent") ?: return null
-            if (bitsPerComponent != 8 || width <= 0 || height <= 0) {
+            if (width <= 0 || height <= 0 ||
+                width.toLong() * height > MAX_EMBEDDED_IMAGE_PIXELS ||
+                bitsPerComponent !in intArrayOf(1, 2, 4, 8, 16) ||
+                isIndexed && bitsPerComponent == 16
+            ) {
                 ReaderDiagnostics.record(
                     "Embedded Flate tile source unsupported page=$pageIndex " +
-                        "image=${width}x$height bits=$bitsPerComponent"
+                        "image=${width}x$height bits=$bitsPerComponent " +
+                        "components=$inputComponents"
                 )
                 return null
             }
 
-            val expectedBytes = width.toLong() * height * components
-            if (expectedBytes > MAX_EMBEDDED_RASTER_BYTES) {
+            val expectedOutputBytes =
+                width.toLong() * height * colorSpace.components
+            if (expectedOutputBytes > MAX_EMBEDDED_RASTER_BYTES) {
                 ReaderDiagnostics.record(
                     "Embedded Flate tile source rejected page=$pageIndex " +
-                        "decodedBytes=$expectedBytes maxBytes=$MAX_EMBEDDED_RASTER_BYTES"
+                        "decodedBytes=$expectedOutputBytes maxBytes=$MAX_EMBEDDED_RASTER_BYTES"
                 )
                 return null
             }
 
-            val decodedSamples = imageRef.readStream()
-            samples = decodedSamples
-            if (decodedSamples.size.toLong() != expectedBytes) {
+            val packedSamples = imageRef.readStream()
+            val unpackedSamples = unpackPdfSamples(
+                packedSamples, width, height, inputComponents, bitsPerComponent
+            )
+            if (unpackedSamples == null) {
+                val rowBytes =
+                    (width.toLong() * inputComponents * bitsPerComponent + 7L) / 8L
                 ReaderDiagnostics.record(
                     "Embedded Flate tile source rejected page=$pageIndex " +
-                        "decodedBytes=${decodedSamples.size} expectedBytes=$expectedBytes"
+                        "filters=$filterNames predictor=$predictor bits=$bitsPerComponent decodedBytes=" +
+                        "${packedSamples.size} expectedDecodedBytes=${rowBytes * height}"
+                )
+                packedSamples.fill(0)
+                return null
+            }
+            if (unpackedSamples !== packedSamples) packedSamples.fill(0)
+            val expandedSamples = if (isIndexed) {
+                expandIndexedSamples(
+                    unpackedSamples, colorSpace.palette, colorSpace.components
+                )
+            } else {
+                unpackedSamples
+            }
+            colorSpace.palette?.fill(0)
+            if (expandedSamples == null) {
+                unpackedSamples.fill(0)
+                ReaderDiagnostics.record(
+                    "Embedded Flate indexed tile source rejected page=$pageIndex " +
+                        "invalidPaletteIndex=true"
                 )
                 return null
             }
+            if (expandedSamples !== unpackedSamples) unpackedSamples.fill(0)
+            samples = expandedSamples
 
             val alphaRef = imageRef.get("SMask")
             if (alphaRef != null && !alphaRef.isNull()) {
@@ -577,26 +792,46 @@ class PdfPageEngine(private val context: Context) {
                     if (!alphaImage.isStream || !allowedAlphaFilters ||
                         alphaColorSpace != "DeviceGray" && alphaColorSpace != "G" ||
                         alphaWidth != width ||
-                        alphaHeight != height || alphaBits != 8 ||
+                        alphaHeight != height ||
+                        alphaBits == null ||
+                        alphaBits !in intArrayOf(1, 2, 4, 8, 16) ||
                         hasPdfEntry(alphaImage, "Mask") ||
-                        hasPdfEntry(alphaImage, "Decode")
+                        hasPdfEntry(alphaImage, "Decode") ||
+                        hasPdfEntry(alphaImage, "Matte") ||
+                        hasPdfEntry(alphaImage, "SMask")
                     ) {
                         ReaderDiagnostics.record(
-                            "Embedded Flate alpha tile source unsupported page=$pageIndex"
+                            "Embedded Flate alpha tile source unsupported page=$pageIndex " +
+                                "filters=$alphaFilters bits=$alphaBits colorSpace=$alphaColorSpace"
                         )
                         return null
                     }
-                    val decodedAlpha = alphaImage.readStream()
-                    if (decodedAlpha.size.toLong() != width.toLong() * height ||
-                        expectedBytes + decodedAlpha.size > MAX_EMBEDDED_RASTER_BYTES
+                    if (samples!!.size.toLong() + width.toLong() * height >
+                        MAX_EMBEDDED_RASTER_BYTES
                     ) {
-                        decodedAlpha.fill(0)
                         ReaderDiagnostics.record(
                             "Embedded Flate alpha tile source rejected page=$pageIndex " +
-                                "decodedBytes=${decodedAlpha.size}"
+                                "reason=combined-raster-limit"
                         )
                         return null
                     }
+                    val packedAlpha = alphaImage.readStream()
+                    val decodedAlpha = unpackPdfSamples(
+                        packedAlpha, width, height, 1, alphaBits
+                    )
+                    if (decodedAlpha == null ||
+                        samples!!.size.toLong() + decodedAlpha.size >
+                        MAX_EMBEDDED_RASTER_BYTES
+                    ) {
+                        packedAlpha.fill(0)
+                        decodedAlpha?.fill(0)
+                        ReaderDiagnostics.record(
+                            "Embedded Flate alpha tile source rejected page=$pageIndex " +
+                                "decodedBytes=${packedAlpha.size}"
+                        )
+                        return null
+                    }
+                    if (decodedAlpha !== packedAlpha) packedAlpha.fill(0)
                     alphaSamples = decodedAlpha
                 } finally {
                     try { resolvedAlpha?.destroy() } catch (_: Throwable) {}
@@ -607,14 +842,17 @@ class PdfPageEngine(private val context: Context) {
             }
 
             val source = EmbeddedFlateSource(
-                pageIndex, width, height, components, decodedSamples, alphaSamples
+                pageIndex, width, height, colorSpace.components, expandedSamples, alphaSamples
             )
             samples = null
             alphaSamples = null
             embeddedFlateSource = source
             ReaderDiagnostics.record(
                 "Embedded Flate tile source ready page=$pageIndex size=${width}x$height " +
-                    "components=$components alpha=${source.alphaSamples != null} " +
+                    "components=${source.components} bits=$bitsPerComponent " +
+                    "colorSpace=${if (isIndexed) "Indexed" else "Device"} " +
+                    "filters=$filterNames predictor=$predictor " +
+                    "alpha=${source.alphaSamples != null} " +
                     "decodedBytes=${source.samples.size}"
             )
             source
@@ -622,6 +860,7 @@ class PdfPageEngine(private val context: Context) {
             ReaderDiagnostics.exception("Open embedded Flate tile source page=$pageIndex", t)
             null
         } finally {
+            try { parsedColorSpace?.palette?.fill(0) } catch (_: Throwable) {}
             samples?.fill(0)
             alphaSamples?.fill(0)
             try { imageRef.destroy() } catch (_: Throwable) {}
