@@ -582,7 +582,6 @@ class PdfPageEngine(private val context: Context) {
             }
 
             val filterNames = getPdfFilterNames(imageRef)
-            val predictor = getPdfPredictor(imageRef)
             if (filterNames != listOf("DCTDecode") && filterNames != listOf("DCT")) {
                 ReaderDiagnostics.record(
                     "Embedded JPEG tile source unsupported page=$pageIndex filter=$filterNames"
@@ -674,6 +673,7 @@ class PdfPageEngine(private val context: Context) {
         var parsedColorSpace: FlateColorSpace? = null
         return try {
             val filterNames = getPdfFilterNames(imageRef)
+            val predictor = getPdfPredictor(imageRef)
             val flateFilters = listOf("FlateDecode")
             val shortFlateFilters = listOf("Fl")
             val ascii85FlateFilters = listOf("ASCII85Decode", "FlateDecode")
@@ -755,9 +755,10 @@ class PdfPageEngine(private val context: Context) {
                 return null
             }
             if (unpackedSamples !== packedSamples) packedSamples.fill(0)
-            val expandedSamples = if (isIndexed) {
+            val palette = colorSpace.palette
+            val expandedSamples = if (palette != null) {
                 expandIndexedSamples(
-                    unpackedSamples, colorSpace.palette, colorSpace.components
+                    unpackedSamples, palette, colorSpace.components
                 )
             } else {
                 unpackedSamples
