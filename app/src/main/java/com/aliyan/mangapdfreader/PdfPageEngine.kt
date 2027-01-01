@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Color
+import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
@@ -1072,8 +1073,13 @@ class PdfPageEngine(private val context: Context) {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inScaled = false
             inMutable = source.alphaSamples != null
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
         }
         val decoded = source.decoder.decodeRegion(sourceRect, options) ?: return null
+        ReaderDiagnostics.record(
+            "Embedded JPEG decoded color space page=${source.pageIndex} " +
+                "colorSpace=${decoded.colorSpace?.name ?: "unknown"}"
+        )
         return try {
             source.alphaSamples?.let { alphaSamples ->
                 val rowPixels = IntArray(decoded.width)
