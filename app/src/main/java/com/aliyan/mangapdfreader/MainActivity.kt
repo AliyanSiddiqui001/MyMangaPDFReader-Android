@@ -275,8 +275,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 maxY
             }
-            val above = anchor.top - wordActionPill.height - verticalGap
-            val below = anchor.bottom + verticalGap
+            val above = (anchor.top - wordActionPill.height - verticalGap).roundToInt()
+            val below = (anchor.bottom + verticalGap).roundToInt()
             val y = if (above >= topLimit || below > bottomLimit) {
                 above.coerceIn(topLimit, bottomLimit)
             } else {
