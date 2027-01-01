@@ -287,7 +287,7 @@ class MainActivity : AppCompatActivity() {
         }
         hudHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
-        aiSheet.closeAndWipe()
+        aiSheet.dispose()
         engine.close()
         super.onDestroy()
     }

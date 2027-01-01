@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import android.view.Gravity
 import android.view.ViewGroup
@@ -28,6 +29,8 @@ class IncognitoAiSheet(private val context: Context) {
 
     private var dialog: Dialog? = null
     private var webView: WebView? = null
+    private var webViewWasUsed = false
+    private var pageLoadStartedAt = 0L
 
     private val desktopChromeUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -167,21 +170,32 @@ class IncognitoAiSheet(private val context: Context) {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.userAgentString = desktopChromeUa
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.textZoom = adaptiveTextZoom
 
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (dialog !== d || !d.isShowing || view !== webView) return
+                    pageLoadStartedAt = SystemClock.elapsedRealtime()
+                    ReaderDiagnostics.record("AI site load started")
+                }
+
                 override fun onPageFinished(view: WebView, finishedUrl: String) {
                     super.onPageFinished(view, finishedUrl)
+                    if (dialog !== d || !d.isShowing || view !== webView) return
+                    val elapsed = SystemClock.elapsedRealtime() - pageLoadStartedAt
+                    ReaderDiagnostics.record("AI site load finished elapsedMs=$elapsed")
                     onPageReady?.invoke(view)
                 }
             }
         }
 
-        CookieManager.getInstance().setAcceptCookie(true)
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
         root.addView(header)
         root.addView(wv)
 
@@ -195,32 +209,71 @@ class IncognitoAiSheet(private val context: Context) {
             setGravity(Gravity.CENTER)
         }
 
-        d.setOnDismissListener { wipeSessionData() }
+        d.setOnDismissListener {
+            if (dialog === d) dialog = null
+            wipeSessionData()
+        }
         dialog = d
         webView = wv
+        webViewWasUsed = true
         d.show()
-        wv.loadUrl(url)
+        cookieManager.removeAllCookies {
+            cookieManager.flush()
+            if (dialog === d && d.isShowing && webView === wv) {
+                wv.loadUrl(url)
+            }
+        }
     }
 
     fun closeAndWipe() {
-        try { dialog?.dismiss() } catch (_: Exception) {}
-        wipeSessionData()
+        val currentDialog = dialog
         dialog = null
+        if (currentDialog?.isShowing == true) {
+            try {
+                currentDialog.dismiss()
+            } catch (_: Exception) {
+                wipeSessionData()
+            }
+        } else {
+            wipeSessionData()
+        }
+    }
+
+    fun dispose() {
+        val activeWebView = webView
+        activeWebView?.clearCache(true)
+        closeAndWipe()
+        if (activeWebView == null && webViewWasUsed) {
+            WebView(context).apply {
+                clearCache(true)
+                destroy()
+            }
+        }
+        webViewWasUsed = false
     }
 
     private fun wipeSessionData() {
+        val currentWebView = webView
+        webView = null
         try {
-            webView?.apply {
+            currentWebView?.apply {
                 stopLoading()
                 clearHistory()
-                clearCache(true)
-                loadUrl("about:blank")
                 destroy()
             }
+        } catch (error: Exception) {
+            ReaderDiagnostics.exception("AI WebView cleanup", error)
+        }
+        try {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
+        } catch (error: Exception) {
+            ReaderDiagnostics.exception("AI cookie cleanup", error)
+        }
+        try {
             WebStorage.getInstance().deleteAllData()
-        } catch (_: Exception) {}
-        webView = null
+        } catch (error: Exception) {
+            ReaderDiagnostics.exception("AI site storage cleanup", error)
+        }
     }
 }
