@@ -14,12 +14,22 @@ import kotlin.math.sin
 object LanczosResampler {
 
     private const val A = 3.0
+    private const val INTERMEDIATE_MAX = 65_535.0
     private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
     private val pool = Executors.newFixedThreadPool(workerCount)
     private val srgbToLinear = FloatArray(256) { channel ->
         val encoded = channel / 255.0
         (if (encoded <= 0.04045) encoded / 12.92
         else Math.pow((encoded + 0.055) / 1.055, 2.4)).toFloat()
+    }
+    private val linearToSrgb = ByteArray(65_536) { sample ->
+        val linear = sample / INTERMEDIATE_MAX
+        val encoded = if (linear <= 0.0031308) {
+            linear * 12.92
+        } else {
+            1.055 * Math.pow(linear, 1.0 / 2.4) - 0.055
+        }
+        (encoded * 255.0 + 0.5).toInt().coerceIn(0, 255).toByte()
     }
 
     private fun lanczosKernel(x: Double): Double {
@@ -175,8 +185,8 @@ object LanczosResampler {
             Math.multiplyExact(targetW, srcH),
             4
         )
-        // Keep linear-light, premultiplied channels in float until both filter passes finish.
-        val tempPixels = FloatArray(tempPixelCount)
+        // 16-bit linear samples preserve more precision than the 8-bit source and output.
+        val tempPixels = ShortArray(tempPixelCount)
 
         runParallelRows(srcH) { startY, endY ->
             val sourceRow = IntArray(srcW)
@@ -228,10 +238,18 @@ object LanczosResampler {
                     }
 
                     val offset = dstRow + x * 4
-                    tempPixels[offset] = aSum.coerceIn(minA.toDouble(), maxA.toDouble()).toFloat()
-                    tempPixels[offset + 1] = rSum.coerceIn(minR.toDouble(), maxR.toDouble()).toFloat()
-                    tempPixels[offset + 2] = gSum.coerceIn(minG.toDouble(), maxG.toDouble()).toFloat()
-                    tempPixels[offset + 3] = bSum.coerceIn(minB.toDouble(), maxB.toDouble()).toFloat()
+                    tempPixels[offset] = toIntermediateSample(
+                        aSum.coerceIn(minA.toDouble(), maxA.toDouble())
+                    )
+                    tempPixels[offset + 1] = toIntermediateSample(
+                        rSum.coerceIn(minR.toDouble(), maxR.toDouble())
+                    )
+                    tempPixels[offset + 2] = toIntermediateSample(
+                        gSum.coerceIn(minG.toDouble(), maxG.toDouble())
+                    )
+                    tempPixels[offset + 3] = toIntermediateSample(
+                        bSum.coerceIn(minB.toDouble(), maxB.toDouble())
+                    )
                 }
             }
         }
@@ -257,10 +275,10 @@ object LanczosResampler {
                     var maxB = 0f
                     for (sampleY in vTable.clampStarts[y]..vTable.clampEnds[y]) {
                         val sourceOffset = (sampleY * targetW + x) * 4
-                        val alpha = tempPixels[sourceOffset]
-                        val r = tempPixels[sourceOffset + 1]
-                        val g = tempPixels[sourceOffset + 2]
-                        val b = tempPixels[sourceOffset + 3]
+                        val alpha = fromIntermediateSample(tempPixels[sourceOffset])
+                        val r = fromIntermediateSample(tempPixels[sourceOffset + 1])
+                        val g = fromIntermediateSample(tempPixels[sourceOffset + 2])
+                        val b = fromIntermediateSample(tempPixels[sourceOffset + 3])
                         minA = minOf(minA, alpha)
                         minR = minOf(minR, r)
                         minG = minOf(minG, g)
@@ -278,10 +296,10 @@ object LanczosResampler {
                     for (t in 0 until count) {
                         val w = vTable.weights[wBase + t]
                         val sourceOffset = ((start + t) * targetW + x) * 4
-                        aSum += tempPixels[sourceOffset] * w
-                        rSum += tempPixels[sourceOffset + 1] * w
-                        gSum += tempPixels[sourceOffset + 2] * w
-                        bSum += tempPixels[sourceOffset + 3] * w
+                        aSum += fromIntermediateSample(tempPixels[sourceOffset]) * w
+                        rSum += fromIntermediateSample(tempPixels[sourceOffset + 1]) * w
+                        gSum += fromIntermediateSample(tempPixels[sourceOffset + 2]) * w
+                        bSum += fromIntermediateSample(tempPixels[sourceOffset + 3]) * w
                     }
 
                     val alpha = aSum.coerceIn(minA.toDouble(), maxA.toDouble()).toFloat()
@@ -311,13 +329,17 @@ object LanczosResampler {
     }
 
     private fun linearToSrgbByte(value: Float): Int {
-        val linear = value.coerceIn(0f, 1f).toDouble()
-        val encoded = if (linear <= 0.0031308) {
-            linear * 12.92
-        } else {
-            1.055 * Math.pow(linear, 1.0 / 2.4) - 0.055
-        }
-        return (encoded * 255.0 + 0.5).toInt().coerceIn(0, 255)
+        val sample = (value.coerceIn(0f, 1f) * INTERMEDIATE_MAX.toFloat() + 0.5f)
+            .toInt().coerceIn(0, 65_535)
+        return linearToSrgb[sample].toInt() and 0xFF
+    }
+
+    private fun toIntermediateSample(value: Double): Short {
+        return (value.coerceIn(0.0, 1.0) * INTERMEDIATE_MAX + 0.5).toInt().toShort()
+    }
+
+    private fun fromIntermediateSample(value: Short): Float {
+        return ((value.toInt() and 0xFFFF) / INTERMEDIATE_MAX).toFloat()
     }
 
     private fun createSrgbBitmap(width: Int, height: Int): Bitmap {
