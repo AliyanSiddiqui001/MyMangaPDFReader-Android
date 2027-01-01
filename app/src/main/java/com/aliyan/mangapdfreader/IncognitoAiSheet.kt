@@ -217,16 +217,13 @@ class IncognitoAiSheet(private val context: Context) {
         webView = wv
         webViewWasUsed = true
         d.show()
-        cookieManager.removeAllCookies {
-            cookieManager.flush()
-            if (dialog === d && d.isShowing && webView === wv) {
-                wv.loadUrl(url)
-            }
-        }
+        ReaderDiagnostics.record("AI site request dispatched")
+        wv.loadUrl(url)
     }
 
     fun closeAndWipe() {
         val currentDialog = dialog
+        if (currentDialog == null && webView == null) return
         dialog = null
         if (currentDialog?.isShowing == true) {
             try {
