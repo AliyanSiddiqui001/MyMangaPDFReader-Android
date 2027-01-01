@@ -7,14 +7,17 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -25,6 +28,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -52,7 +56,12 @@ class MainActivity : AppCompatActivity() {
 
     private var hudVisible = true
     private var isOpeningPdf = false
+    @Volatile
+    private var activityDestroyed = false
+    private val documentLifecycleLock = Any()
     private var currentSelectedWord: String? = null
+    private var selectionActionAnchor: RectF? = null
+    private var lastSelectionActionBounds: RectF? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val hudHandler = Handler(Looper.getMainLooper())
     private val autoHideHudRunnable = Runnable { setHudVisibility(false) }
@@ -62,18 +71,23 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         if (uri == null || isOpeningPdf) return@registerForActivityResult
         isOpeningPdf = true
+        ReaderDiagnostics.record("Open document requested")
         aiSheet.closeAndWipe()
         Toast.makeText(this, "Loading PDF...", Toast.LENGTH_SHORT).show()
 
         ioExecutor.execute {
-            val opened = engine.openDocument(uri)
+            val opened = synchronized(documentLifecycleLock) {
+                if (activityDestroyed) false else engine.openDocument(uri)
+            }
             runOnUiThread {
                 isOpeningPdf = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (activityDestroyed || isFinishing || isDestroyed) return@runOnUiThread
                 if (opened) {
+                    ReaderDiagnostics.record("Document opened pages=${engine.pageCount}")
                     canvasView.onDocumentLoaded()
                     scheduleHudAutoHide()
                 } else {
+                    ReaderDiagnostics.record("Document open failed")
                     Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -82,6 +96,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ReaderDiagnostics.record(
+            "Activity created device=${android.os.Build.MANUFACTURER} " +
+                "${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT}"
+        )
         enableImmersiveFullscreen()
         setContentView(R.layout.activity_main)
 
@@ -117,6 +135,15 @@ class MainActivity : AppCompatActivity() {
             if (!isOpeningPdf) {
                 openPdfLauncher.launch(arrayOf("application/pdf"))
             }
+        }
+
+        findViewById<Button>(R.id.btnCopyDebugLog).setOnClickListener {
+            ReaderDiagnostics.record("Diagnostic log copied by user")
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText("MyMangaPDFReader diagnostic log", ReaderDiagnostics.report())
+            )
+            Toast.makeText(this, "Diagnostic log copied. Paste it into your support message.", Toast.LENGTH_LONG).show()
         }
 
         btnModeMangaRtl.setOnClickListener { switchReadingMode("manga_rtl") }
@@ -179,6 +206,24 @@ class MainActivity : AppCompatActivity() {
         canvasView.onWordSelected = { word ->
             currentSelectedWord = word
             wordActionPill.visibility = if (word != null) View.VISIBLE else View.GONE
+            if (word == null) {
+                selectionActionAnchor = null
+                lastSelectionActionBounds = null
+            }
+        }
+
+        canvasView.onSelectionBoundsChanged = { bounds ->
+            if (bounds == null) {
+                selectionActionAnchor = null
+                lastSelectionActionBounds = null
+            } else {
+                val previousBounds = lastSelectionActionBounds
+                if (previousBounds == null || previousBounds != bounds) {
+                    selectionActionAnchor = RectF(bounds)
+                    lastSelectionActionBounds = RectF(bounds)
+                    positionWordActionPill()
+                }
+            }
         }
 
         canvasView.onCenterTapped = {
@@ -186,7 +231,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         snipOverlay.onSnipConfirmed = { croppedBmp ->
-            aiSheet.searchImage(croppedBmp, "Define this image")
+            try {
+                aiSheet.searchImage(croppedBmp, "Define this image")
+            } finally {
+                if (!croppedBmp.isRecycled) croppedBmp.recycle()
+            }
         }
     }
 
@@ -200,6 +249,55 @@ class MainActivity : AppCompatActivity() {
             canvasView.draw(c)
             snipOverlay.startSnip(bmp)
         }, 80)
+    }
+
+    private fun positionWordActionPill() {
+        if (selectionActionAnchor == null) return
+        if (wordActionPill.visibility != View.VISIBLE) return
+        wordActionPill.post {
+            if (activityDestroyed || currentSelectedWord == null ||
+                wordActionPill.width == 0 || wordActionPill.height == 0
+            ) return@post
+            val anchor = selectionActionAnchor ?: return@post
+
+            val root = findViewById<FrameLayout>(R.id.rootContainer)
+            val horizontalMargin = (8 * resources.displayMetrics.density).roundToInt()
+            val verticalGap = (10 * resources.displayMetrics.density).roundToInt()
+            val maxY = (root.height - wordActionPill.height - verticalGap).coerceAtLeast(0)
+            val topLimit = if (topToolbar.visibility == View.VISIBLE) {
+                (topToolbar.bottom + verticalGap).coerceAtMost(maxY)
+            } else {
+                verticalGap.coerceAtMost(maxY)
+            }
+            val bottomLimit = if (bottomBar.visibility == View.VISIBLE) {
+                (bottomBar.top - verticalGap - wordActionPill.height).coerceAtLeast(topLimit)
+                    .coerceAtMost(maxY)
+            } else {
+                maxY
+            }
+            val above = (anchor.top - wordActionPill.height - verticalGap).roundToInt()
+            val below = (anchor.bottom + verticalGap).roundToInt()
+            val y = if (above >= topLimit || below > bottomLimit) {
+                above.coerceIn(topLimit, bottomLimit)
+            } else {
+                below.coerceIn(topLimit, bottomLimit)
+            }
+            val x = (anchor.centerX() - wordActionPill.width / 2f)
+                .roundToInt()
+                .coerceIn(
+                    horizontalMargin,
+                    (root.width - wordActionPill.width - horizontalMargin).coerceAtLeast(horizontalMargin)
+                )
+            val params = wordActionPill.layoutParams as FrameLayout.LayoutParams
+            if (params.leftMargin != x || params.topMargin != y ||
+                params.gravity != (Gravity.TOP or Gravity.LEFT)
+            ) {
+                params.gravity = Gravity.TOP or Gravity.LEFT
+                params.leftMargin = x
+                params.topMargin = y
+                wordActionPill.layoutParams = params
+            }
+        }
     }
 
     private fun switchReadingMode(newMode: String) {
@@ -257,9 +355,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        synchronized(documentLifecycleLock) {
+            activityDestroyed = true
+        }
         hudHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
-        aiSheet.closeAndWipe()
+        aiSheet.dispose()
         engine.close()
         super.onDestroy()
     }
