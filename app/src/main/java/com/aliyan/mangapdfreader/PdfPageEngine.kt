@@ -78,8 +78,6 @@ class PdfPageEngine(private val context: Context) {
     private var cachedMasterBmp: Bitmap? = null
     private var embeddedJpegSource: EmbeddedJpegSource? = null
     private var embeddedFlateSource: EmbeddedFlateSource? = null
-    private var embeddedPixmapPage = -1
-    private var embeddedPixmapBitmap: Bitmap? = null
 
     @Volatile
     var pageCount: Int = 0
@@ -381,7 +379,6 @@ class PdfPageEngine(private val context: Context) {
         embeddedJpegSource?.takeIf { it.pageIndex == pageIndex }?.let { return it }
         embeddedJpegSource?.close()
         embeddedJpegSource = null
-        if (embeddedPixmapPage != pageIndex) clearEmbeddedPixmapSource()
         if (embeddedFlateSource?.pageIndex != pageIndex) {
             embeddedFlateSource?.close()
             embeddedFlateSource = null
@@ -494,7 +491,6 @@ class PdfPageEngine(private val context: Context) {
         embeddedFlateSource?.takeIf { it.pageIndex == pageIndex }?.let { return it }
         embeddedFlateSource?.close()
         embeddedFlateSource = null
-        if (embeddedPixmapPage != pageIndex) clearEmbeddedPixmapSource()
         if (embeddedJpegSource?.pageIndex != pageIndex) {
             embeddedJpegSource?.close()
             embeddedJpegSource = null
@@ -533,7 +529,6 @@ class PdfPageEngine(private val context: Context) {
                     return null
                 }
             }
-
             val width = getPdfInteger(imageRef, "Width") ?: return null
             val height = getPdfInteger(imageRef, "Height") ?: return null
             val bitsPerComponent = getPdfInteger(imageRef, "BitsPerComponent") ?: return null
@@ -631,47 +626,6 @@ class PdfPageEngine(private val context: Context) {
             alphaSamples?.fill(0)
             try { imageRef.destroy() } catch (_: Throwable) {}
         }
-    }
-
-    private fun openEmbeddedPixmapSource(
-        pageIndex: Int,
-        expectedAspect: Float
-    ): Bitmap? {
-        embeddedPixmapBitmap?.takeIf {
-            embeddedPixmapPage == pageIndex && !it.isRecycled
-        }?.let { return it }
-        clearEmbeddedPixmapSource()
-
-        val bitmap = extractSinglePageImage(
-            pageIndex,
-            expectedAspect,
-            allowBlankImage = true
-        ) ?: return null
-        val sourceAspect = bitmap.width.toFloat() / bitmap.height
-        if (kotlin.math.abs(sourceAspect - expectedAspect) > expectedAspect * 0.002f) {
-            ReaderDiagnostics.record(
-                "Embedded MuPDF image fallback rejected page=$pageIndex " +
-                    "size=${bitmap.width}x${bitmap.height} sourceAspect=$sourceAspect " +
-                    "pageAspect=$expectedAspect"
-            )
-            bitmap.recycle()
-            return null
-        }
-
-        embeddedPixmapPage = pageIndex
-        embeddedPixmapBitmap = bitmap
-        ReaderDiagnostics.record(
-            "Embedded MuPDF image fallback ready page=$pageIndex " +
-                "size=${bitmap.width}x${bitmap.height} colorSpace=${bitmap.colorSpace?.name}"
-        )
-        return bitmap
-    }
-
-    private fun clearEmbeddedPixmapSource() {
-        val bitmap = embeddedPixmapBitmap
-        embeddedPixmapBitmap = null
-        embeddedPixmapPage = -1
-        if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
     }
 
     private fun extractSinglePageImage(
@@ -1007,31 +961,6 @@ class PdfPageEngine(private val context: Context) {
                 }
 
                 if (preferEmbeddedImage) {
-                    val decodedImage = openEmbeddedPixmapSource(pageIndex, aspect)
-                    if (decodedImage != null) {
-                        val embeddedPage = renderEmbeddedBitmapRegion(
-                            decodedImage, RectF(0f, 0f, 1f, 1f), w, h
-                        )
-                        val previousMaster = cachedMasterBmp
-                        cachedMasterBmp = null
-                        cachedMasterPage = pageIndex
-                        cachedMasterRequestWidth = decodedImage.width
-                        if (previousMaster != null && !previousMaster.isRecycled) {
-                            previousMaster.recycle()
-                        }
-                        ReaderDiagnostics.record(
-                            "Embedded source selected page=$pageIndex " +
-                                "source=${decodedImage.width}x${decodedImage.height} " +
-                                "decoder=mupdf-pixmap"
-                        )
-                        ReaderDiagnostics.record(
-                            "Page render complete page=$pageIndex theme=$proseTheme " +
-                                "bitmap=${ReaderDiagnostics.bitmapSummary(embeddedPage)} " +
-                                "source=embedded-mupdf-image elapsedMs=${elapsedMs(startedAt)}"
-                        )
-                        return if (proseTheme == "original") embeddedPage
-                        else applyProseTheme(embeddedPage, proseTheme)
-                    }
                     ReaderDiagnostics.record(
                         "Image-mode page unavailable page=$pageIndex " +
                             "reason=no supported embedded viewport decoder"
@@ -1175,33 +1104,6 @@ class PdfPageEngine(private val context: Context) {
             LanczosResampler.resize(decoded, targetWidth, targetHeight)
         } finally {
             decoded.recycle()
-        }
-    }
-
-    private fun renderEmbeddedBitmapRegion(
-        source: Bitmap,
-        normalizedRegion: RectF,
-        targetWidth: Int,
-        targetHeight: Int
-    ): Bitmap {
-        val left = (normalizedRegion.left.coerceIn(0f, 1f) * source.width)
-            .toInt().coerceIn(0, source.width - 1)
-        val top = (normalizedRegion.top.coerceIn(0f, 1f) * source.height)
-            .toInt().coerceIn(0, source.height - 1)
-        val right = ceil(normalizedRegion.right.coerceIn(0f, 1f) * source.width)
-            .toInt().coerceIn(left + 1, source.width)
-        val bottom = ceil(normalizedRegion.bottom.coerceIn(0f, 1f) * source.height)
-            .toInt().coerceIn(top + 1, source.height)
-        val regionWidth = right - left
-        val regionHeight = bottom - top
-        return LanczosResampler.resize(
-            regionWidth, regionHeight, targetWidth, targetHeight
-        ) { row, pixels ->
-            synchronized(source) {
-                source.getPixels(
-                    pixels, 0, regionWidth, left, top + row, regionWidth, 1
-                )
-            }
         }
     }
 
@@ -1380,24 +1282,6 @@ class PdfPageEngine(private val context: Context) {
                         ReaderDiagnostics.record(
                             "Embedded Flate region unavailable page=$pageIndex"
                         )
-                    }
-                    val decodedImage = openEmbeddedPixmapSource(
-                        pageIndex,
-                        getPageAspectRatio(pageIndex).coerceAtLeast(0.0001f)
-                    )
-                    if (decodedImage != null) {
-                        val regionBitmap = renderEmbeddedBitmapRegion(
-                            decodedImage,
-                            normalizedRegion,
-                            viewportWidth,
-                            viewportHeight
-                        )
-                        ReaderDiagnostics.record(
-                            "Embedded MuPDF image region complete page=$pageIndex " +
-                                "size=${decodedImage.width}x${decodedImage.height} " +
-                                "bounds=$normalizedRegion output=${regionBitmap.width}x${regionBitmap.height}"
-                        )
-                        return regionBitmap
                     }
                     ReaderDiagnostics.record(
                         "Embedded region unavailable page=$pageIndex " +
@@ -1585,7 +1469,6 @@ class PdfPageEngine(private val context: Context) {
         embeddedJpegSource = null
         embeddedFlateSource?.close()
         embeddedFlateSource = null
-        clearEmbeddedPixmapSource()
         val master = cachedMasterBmp
         cachedMasterBmp = null
         cachedMasterPage = -1
