@@ -32,6 +32,7 @@ class ReaderCanvasView @JvmOverloads constructor(
 
     var onPageChanged: ((Int, Int) -> Unit)? = null
     var onWordSelected: ((String?) -> Unit)? = null
+    var onSelectionBoundsChanged: ((RectF?) -> Unit)? = null
     var onCenterTapped: (() -> Unit)? = null
 
     private var executor: ExecutorService = newRenderExecutor()
@@ -393,6 +394,21 @@ class ReaderCanvasView @JvmOverloads constructor(
         canvas.restore()
 
         drawSelectionHandles(canvas)
+        if (selectedWordRects.isEmpty()) {
+            onSelectionBoundsChanged?.invoke(null)
+        } else {
+            val bounds = RectF(selectedWordRects.first())
+            for (index in 1 until selectedWordRects.size) {
+                bounds.union(selectedWordRects[index])
+            }
+            bounds.set(
+                bounds.left * scaleFactor + panX,
+                bounds.top * scaleFactor + panY,
+                bounds.right * scaleFactor + panX,
+                bounds.bottom * scaleFactor + panY
+            )
+            onSelectionBoundsChanged?.invoke(bounds)
+        }
     }
 
     private fun drawSelectionHandles(canvas: Canvas) {
