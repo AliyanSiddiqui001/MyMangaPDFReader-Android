@@ -1014,7 +1014,14 @@ class PdfPageEngine(private val context: Context) {
                 ?: 1
             val predictorBits = getPdfDecodeParameterInteger(imageRef, "BitsPerComponent")
                 ?: 8
-            val predictorSamples = if (predictor == 1 || predictorBits == bitsPerComponent) {
+            val rowBytesLong =
+                (width.toLong() * inputComponents * bitsPerComponent + 7L) / 8L
+            val expectedPackedSize = rowBytesLong * height
+            val predictorSamples = if (predictor == 1 ||
+                packedSamples.size.toLong() == expectedPackedSize
+            ) {
+                packedSamples
+            } else if (predictorBits == bitsPerComponent) {
                 applyPdfPredictor(
                     packedSamples,
                     width,
