@@ -73,3 +73,19 @@ Repositories in `settings.gradle.kts`: `google()`, `mavenCentral()`, `https://ma
 - Avoid introducing new dependencies (Compose, ViewBinding, Room, Navigation, etc.) unless explicitly requested.
 - Follow the existing `findViewById` + XML layout pattern for UI changes.
 - Verify the exact file before editing; do not assume missing files (e.g., no `README.md` or unit test suite exists in the repo).
+- Understand the requested change before editing; inspect only the relevant source files and reuse existing components.
+- Preserve all existing functionality and make the smallest possible code changes.
+- Do not run APK builds, Gradle builds, or Android emulators unless explicitly requested. The user tests the APK generated through GitHub Actions.
+
+## GitHub Workflow
+- Work directly on `main`.
+- Commit completed changes directly to `main` and push to GitHub.
+- Use one descriptive commit per logical task.
+- Never force-push or rewrite Git history.
+- Report the commit hash and changed files after each commit.
+
+## Resource Management
+- Use `AGENTS.md` as the persistent project reference; do not repeatedly inspect the entire repository.
+- Avoid unnecessary subagents, parallel agents, tool calls, and repeated explanations.
+- Keep responses and reports concise.
+
