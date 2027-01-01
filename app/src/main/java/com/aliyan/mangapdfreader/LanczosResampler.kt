@@ -1,9 +1,11 @@
 package com.aliyan.mangapdfreader
 
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -11,9 +13,14 @@ import kotlin.math.sin
 
 object LanczosResampler {
 
-    private const val A = 3.0 // True 6-tap Lanczos-3 kernel (matches Perfect Viewer & PC pyvips)
-    private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    private const val A = 3.0
+    private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
     private val pool = Executors.newFixedThreadPool(workerCount)
+    private val srgbToLinear = FloatArray(256) { channel ->
+        val encoded = channel / 255.0
+        (if (encoded <= 0.04045) encoded / 12.92
+        else Math.pow((encoded + 0.055) / 1.055, 2.4)).toFloat()
+    }
 
     private fun lanczosKernel(x: Double): Double {
         val ax = if (x < 0.0) -x else x
@@ -23,20 +30,13 @@ object LanczosResampler {
         return (A * sin(pix) * sin(pix / A)) / (pix * pix)
     }
 
-    private inline fun clampToRange(value: Float, minimum: Int, maximum: Int): Float {
-        return value.coerceIn(minimum.toFloat(), maximum.toFloat())
-    }
-
-    private inline fun clampToRange(value: Float, minimum: Float, maximum: Float): Float {
-        return value.coerceIn(minimum, maximum)
-    }
-
     private class TapTable(
-        val dstSize: Int,
         val starts: IntArray,
         val counts: IntArray,
-        val weights: FloatArray,
-        val maxTaps: Int
+        val weights: DoubleArray,
+        val maxTaps: Int,
+        val clampStarts: IntArray,
+        val clampEnds: IntArray
     )
 
     private fun buildTapTable(srcSize: Int, dstSize: Int): TapTable {
@@ -47,41 +47,50 @@ object LanczosResampler {
 
         val starts = IntArray(dstSize)
         val counts = IntArray(dstSize)
-        val weights = FloatArray(Math.multiplyExact(dstSize, maxTaps))
+        val weights = DoubleArray(Math.multiplyExact(dstSize, maxTaps))
+        val clampStarts = IntArray(dstSize)
+        val clampEnds = IntArray(dstSize)
 
         for (dst in 0 until dstSize) {
             val center = (dst + 0.5) / scale - 0.5
             val left = floor(center - support).toInt().coerceAtLeast(0)
             val right = ceil(center + support).toInt().coerceAtMost(srcSize - 1)
+            val footprintRadius = 0.5 / scale
 
             starts[dst] = left
+            clampStarts[dst] = minOf(
+                floor(center).toInt(),
+                floor(center - footprintRadius - 0.5).toInt() + 1
+            ).coerceIn(0, srcSize - 1)
+            clampEnds[dst] = maxOf(
+                floor(center).toInt() + 1,
+                ceil(center + footprintRadius + 0.5).toInt() - 1
+            ).coerceIn(0, srcSize - 1)
             var count = 0
             var weightSum = 0.0
             val baseIdx = dst * maxTaps
 
             for (src in left..right) {
                 val w = lanczosKernel((src - center) * filterScale)
-                if (w != 0.0) {
-                    weights[baseIdx + count] = w.toFloat()
-                    weightSum += w
-                    count++
-                }
+                weights[baseIdx + count] = w
+                weightSum += w
+                count++
             }
 
             if (weightSum != 0.0) {
-                val invSum = (1.0 / weightSum).toFloat()
+                val invSum = 1.0 / weightSum
                 for (i in 0 until count) {
                     weights[baseIdx + i] *= invSum
                 }
             } else {
                 starts[dst] = center.toInt().coerceIn(0, srcSize - 1)
-                weights[baseIdx] = 1.0f
+                weights[baseIdx] = 1.0
                 count = 1
             }
             counts[dst] = count
         }
 
-        return TapTable(dstSize, starts, counts, weights, maxTaps)
+        return TapTable(starts, counts, weights, maxTaps, clampStarts, clampEnds)
     }
 
     private fun runParallelRows(totalRows: Int, block: (startRow: Int, endRow: Int) -> Unit) {
@@ -98,12 +107,28 @@ object LanczosResampler {
             tasks.add(Callable { block(s, e) })
             row = e
         }
-        val futures: List<Future<Unit>> = pool.invokeAll(tasks)
+        val futures = try {
+            pool.invokeAll(tasks)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Lanczos resampling interrupted").also {
+                it.initCause(interrupted)
+            }
+        }
         try {
             futures.forEach { it.get() }
-        } catch (failure: Throwable) {
+        } catch (interrupted: InterruptedException) {
             futures.forEach { it.cancel(true) }
-            throw failure
+            Thread.currentThread().interrupt()
+            throw CancellationException("Lanczos resampling interrupted").also {
+                it.initCause(interrupted)
+            }
+        } catch (failure: ExecutionException) {
+            futures.forEach { it.cancel(true) }
+            throw failure.cause ?: failure
+        } catch (cancelled: CancellationException) {
+            futures.forEach { it.cancel(true) }
+            throw cancelled
         }
     }
 
@@ -134,11 +159,9 @@ object LanczosResampler {
         require(srcW > 0 && srcH > 0)
         val targetW = dstW.coerceAtLeast(1)
         val targetH = dstH.coerceAtLeast(1)
-        val horizontalScale = targetW.toDouble() / srcW.toDouble()
-        val verticalScale = targetH.toDouble() / srcH.toDouble()
 
         if (srcW == targetW && srcH == targetH) {
-            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val out = createSrgbBitmap(targetW, targetH)
             val rowPixels = IntArray(srcW)
             for (row in 0 until srcH) {
                 readSourceRow(row, rowPixels)
@@ -147,162 +170,169 @@ object LanczosResampler {
             return out
         }
 
-        // Pass 1: Horizontal Lanczos-3
         val hTable = buildTapTable(srcW, targetW)
-        val tempPixels = IntArray(Math.multiplyExact(targetW, srcH))
-        val hMaxTaps = hTable.maxTaps
+        val tempPixelCount = Math.multiplyExact(
+            Math.multiplyExact(targetW, srcH),
+            4
+        )
+        // Keep linear-light, premultiplied channels in float until both filter passes finish.
+        val tempPixels = FloatArray(tempPixelCount)
 
         runParallelRows(srcH) { startY, endY ->
             val sourceRow = IntArray(srcW)
             for (y in startY until endY) {
+                checkWorkerInterrupted()
                 readSourceRow(y, sourceRow)
-                val dstRow = y * targetW
+                val dstRow = y * targetW * 4
                 for (x in 0 until targetW) {
                     val start = hTable.starts[x]
                     val count = hTable.counts[x]
-                    val wBase = x * hMaxTaps
-                    val center = (x + 0.5) / horizontalScale - 0.5
-                    val footprintRadius = 0.5 / horizontalScale
-                    // Bound ringing without discarding ink covered by this output pixel.
-                    val rangeStart = minOf(
-                        floor(center).toInt(),
-                        floor(center - footprintRadius - 0.5).toInt() + 1
-                    ).coerceIn(0, srcW - 1)
-                    val rangeEnd = maxOf(
-                        floor(center).toInt() + 1,
-                        ceil(center + footprintRadius + 0.5).toInt() - 1
-                    ).coerceIn(0, srcW - 1)
-                    var minA = 255
-                    var minR = 255f
-                    var minG = 255f
-                    var minB = 255f
-                    var maxA = 0
+                    val wBase = x * hTable.maxTaps
+                    var minA = 1f
+                    var minR = 1f
+                    var minG = 1f
+                    var minB = 1f
+                    var maxA = 0f
                     var maxR = 0f
                     var maxG = 0f
                     var maxB = 0f
-                    for (sampleX in rangeStart..rangeEnd) {
+                    for (sampleX in hTable.clampStarts[x]..hTable.clampEnds[x]) {
                         val px = sourceRow[sampleX]
-                        val a = (px ushr 24) and 0xFF
-                        val alpha = a / 255f
-                        val r = ((px ushr 16) and 0xFF) * alpha
-                        val g = ((px ushr 8) and 0xFF) * alpha
-                        val b = (px and 0xFF) * alpha
-                        minA = minOf(minA, a)
+                        val alpha = ((px ushr 24) and 0xFF) / 255f
+                        val r = srgbToLinear[(px ushr 16) and 0xFF] * alpha
+                        val g = srgbToLinear[(px ushr 8) and 0xFF] * alpha
+                        val b = srgbToLinear[px and 0xFF] * alpha
+                        minA = minOf(minA, alpha)
                         minR = minOf(minR, r)
                         minG = minOf(minG, g)
                         minB = minOf(minB, b)
-                        maxA = maxOf(maxA, a)
+                        maxA = maxOf(maxA, alpha)
                         maxR = maxOf(maxR, r)
                         maxG = maxOf(maxG, g)
                         maxB = maxOf(maxB, b)
                     }
 
-                    var aSum = 0f
-                    var rSum = 0f
-                    var gSum = 0f
-                    var bSum = 0f
+                    var aSum = 0.0
+                    var rSum = 0.0
+                    var gSum = 0.0
+                    var bSum = 0.0
 
                     for (t in 0 until count) {
                         val w = hTable.weights[wBase + t]
                         val px = sourceRow[start + t]
-                        val alpha = (px ushr 24) and 0xFF
-                        val alphaScale = alpha / 255f
+                        val alpha = ((px ushr 24) and 0xFF) / 255.0
                         aSum += alpha * w
-                        rSum += ((px ushr 16) and 0xFF) * alphaScale * w
-                        gSum += ((px ushr 8) and 0xFF) * alphaScale * w
-                        bSum += (px and 0xFF) * alphaScale * w
+                        rSum += srgbToLinear[(px ushr 16) and 0xFF] * alpha * w
+                        gSum += srgbToLinear[(px ushr 8) and 0xFF] * alpha * w
+                        bSum += srgbToLinear[px and 0xFF] * alpha * w
                     }
 
-                    val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
-                    val alpha = a / 255f
-                    val r = unpremultiply(clampToRange(rSum, minR, maxR), alpha)
-                    val g = unpremultiply(clampToRange(gSum, minG, maxG), alpha)
-                    val b = unpremultiply(clampToRange(bSum, minB, maxB), alpha)
-                    tempPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                    val offset = dstRow + x * 4
+                    tempPixels[offset] = aSum.coerceIn(minA.toDouble(), maxA.toDouble()).toFloat()
+                    tempPixels[offset + 1] = rSum.coerceIn(minR.toDouble(), maxR.toDouble()).toFloat()
+                    tempPixels[offset + 2] = gSum.coerceIn(minG.toDouble(), maxG.toDouble()).toFloat()
+                    tempPixels[offset + 3] = bSum.coerceIn(minB.toDouble(), maxB.toDouble()).toFloat()
                 }
             }
         }
 
-        // Pass 2: Vertical Lanczos-3
         val vTable = buildTapTable(srcH, targetH)
         val dstPixels = IntArray(Math.multiplyExact(targetW, targetH))
-        val vMaxTaps = vTable.maxTaps
 
         runParallelRows(targetH) { startY, endY ->
             for (y in startY until endY) {
+                checkWorkerInterrupted()
                 val start = vTable.starts[y]
                 val count = vTable.counts[y]
-                val wBase = y * vMaxTaps
+                val wBase = y * vTable.maxTaps
                 val dstRow = y * targetW
-                val center = (y + 0.5) / verticalScale - 0.5
-                val footprintRadius = 0.5 / verticalScale
-                val rangeStart = minOf(
-                    floor(center).toInt(),
-                    floor(center - footprintRadius - 0.5).toInt() + 1
-                ).coerceIn(0, srcH - 1)
-                val rangeEnd = maxOf(
-                    floor(center).toInt() + 1,
-                    ceil(center + footprintRadius + 0.5).toInt() - 1
-                ).coerceIn(0, srcH - 1)
-
                 for (x in 0 until targetW) {
-                    var minA = 255
-                    var minR = 255f
-                    var minG = 255f
-                    var minB = 255f
-                    var maxA = 0
+                    var minA = 1f
+                    var minR = 1f
+                    var minG = 1f
+                    var minB = 1f
+                    var maxA = 0f
                     var maxR = 0f
                     var maxG = 0f
                     var maxB = 0f
-                    for (sampleY in rangeStart..rangeEnd) {
-                        val px = tempPixels[sampleY * targetW + x]
-                        val a = (px ushr 24) and 0xFF
-                        val alpha = a / 255f
-                        val r = ((px ushr 16) and 0xFF) * alpha
-                        val g = ((px ushr 8) and 0xFF) * alpha
-                        val b = (px and 0xFF) * alpha
-                        minA = minOf(minA, a)
+                    for (sampleY in vTable.clampStarts[y]..vTable.clampEnds[y]) {
+                        val sourceOffset = (sampleY * targetW + x) * 4
+                        val alpha = tempPixels[sourceOffset]
+                        val r = tempPixels[sourceOffset + 1]
+                        val g = tempPixels[sourceOffset + 2]
+                        val b = tempPixels[sourceOffset + 3]
+                        minA = minOf(minA, alpha)
                         minR = minOf(minR, r)
                         minG = minOf(minG, g)
                         minB = minOf(minB, b)
-                        maxA = maxOf(maxA, a)
+                        maxA = maxOf(maxA, alpha)
                         maxR = maxOf(maxR, r)
                         maxG = maxOf(maxG, g)
                         maxB = maxOf(maxB, b)
                     }
-                    var aSum = 0f
-                    var rSum = 0f
-                    var gSum = 0f
-                    var bSum = 0f
+                    var aSum = 0.0
+                    var rSum = 0.0
+                    var gSum = 0.0
+                    var bSum = 0.0
 
                     for (t in 0 until count) {
                         val w = vTable.weights[wBase + t]
-                        val px = tempPixels[(start + t) * targetW + x]
-                        val alpha = (px ushr 24) and 0xFF
-                        val alphaScale = alpha / 255f
-                        aSum += alpha * w
-                        rSum += ((px ushr 16) and 0xFF) * alphaScale * w
-                        gSum += ((px ushr 8) and 0xFF) * alphaScale * w
-                        bSum += (px and 0xFF) * alphaScale * w
+                        val sourceOffset = ((start + t) * targetW + x) * 4
+                        aSum += tempPixels[sourceOffset] * w
+                        rSum += tempPixels[sourceOffset + 1] * w
+                        gSum += tempPixels[sourceOffset + 2] * w
+                        bSum += tempPixels[sourceOffset + 3] * w
                     }
 
-                    val a = (clampToRange(aSum, minA, maxA) + 0.5f).toInt()
-                    val alpha = a / 255f
-                    val r = unpremultiply(clampToRange(rSum, minR, maxR), alpha)
-                    val g = unpremultiply(clampToRange(gSum, minG, maxG), alpha)
-                    val b = unpremultiply(clampToRange(bSum, minB, maxB), alpha)
-                    dstPixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                    val alpha = aSum.coerceIn(minA.toDouble(), maxA.toDouble()).toFloat()
+                    val premultipliedRed =
+                        rSum.coerceIn(minR.toDouble(), maxR.toDouble()).toFloat()
+                    val premultipliedGreen =
+                        gSum.coerceIn(minG.toDouble(), maxG.toDouble()).toFloat()
+                    val premultipliedBlue =
+                        bSum.coerceIn(minB.toDouble(), maxB.toDouble()).toFloat()
+                    val alphaByte = (alpha * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val pixel = if (alpha <= 0f) {
+                        0
+                    } else {
+                        val red = linearToSrgbByte(premultipliedRed / alpha)
+                        val green = linearToSrgbByte(premultipliedGreen / alpha)
+                        val blue = linearToSrgbByte(premultipliedBlue / alpha)
+                        (alphaByte shl 24) or (red shl 16) or (green shl 8) or blue
+                    }
+                    dstPixels[dstRow + x] = pixel
                 }
             }
         }
 
-        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val out = createSrgbBitmap(targetW, targetH)
         out.setPixels(dstPixels, 0, targetW, 0, 0, targetW, targetH)
         return out
     }
 
-    private fun unpremultiply(value: Float, alpha: Float): Int {
-        if (alpha <= 0f) return 0
-        return (value / alpha + 0.5f).toInt().coerceIn(0, 255)
+    private fun linearToSrgbByte(value: Float): Int {
+        val linear = value.coerceIn(0f, 1f).toDouble()
+        val encoded = if (linear <= 0.0031308) {
+            linear * 12.92
+        } else {
+            1.055 * Math.pow(linear, 1.0 / 2.4) - 0.055
+        }
+        return (encoded * 255.0 + 0.5).toInt().coerceIn(0, 255)
+    }
+
+    private fun createSrgbBitmap(width: Int, height: Int): Bitmap {
+        return Bitmap.createBitmap(
+            width,
+            height,
+            Bitmap.Config.ARGB_8888,
+            true,
+            ColorSpace.get(ColorSpace.Named.SRGB)
+        )
+    }
+
+    private fun checkWorkerInterrupted() {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Lanczos resampling cancelled")
+        }
     }
 }
