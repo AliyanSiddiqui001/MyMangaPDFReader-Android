@@ -2186,10 +2186,10 @@ class PdfPageEngine(private val context: Context) {
     }
 
     /**
-     * Renders a dedicated temporary bitmap for on-demand OCR without modifying,
-     * recycling, or interfering with cached display bitmaps or tile sources.
+     * Renders a dedicated temporary high-resolution bitmap for on-demand OCR without
+     * modifying, recycling, or interfering with cached display bitmaps or tile sources.
      */
-    fun renderPageForOcr(pageIndex: Int, targetWidthPx: Int = 1600): Bitmap? {
+    fun renderPageForOcr(pageIndex: Int, targetWidthPx: Int = 2400): Bitmap? {
         synchronized(this) {
             val d = doc ?: return null
             if (pageIndex !in 0 until pageCount) return null
@@ -2201,9 +2201,13 @@ class PdfPageEngine(private val context: Context) {
                 val bounds = page.bounds
                 val pageW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
                 val pageH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
-                val maxSideScale = 2400f / maxOf(pageW, pageH)
-                val targetScale = (targetWidthPx.toFloat() / pageW).coerceAtMost(maxSideScale)
-                    .coerceAtLeast(0.25f)
+                val maxSideScale = 3600f / maxOf(pageW, pageH)
+                val maxPixelsScale = sqrt(10_000_000f / (pageW * pageH))
+                val targetScale = minOf(
+                    targetWidthPx.toFloat() / pageW,
+                    maxSideScale,
+                    maxPixelsScale
+                ).coerceAtLeast(0.25f)
                 val outW = ceil(pageW * targetScale).toInt().coerceAtLeast(1)
                 val outH = ceil(pageH * targetScale).toInt().coerceAtLeast(1)
 
