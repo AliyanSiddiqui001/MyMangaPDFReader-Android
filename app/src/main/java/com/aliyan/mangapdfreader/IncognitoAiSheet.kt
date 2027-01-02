@@ -138,8 +138,16 @@ class IncognitoAiSheet(private val context: Context) {
                                     box.dispatchEvent(new Event('input', { bubbles: true }));
                                 }
                                 setTimeout(() => {
-                                    const btn = document.querySelector('button[aria-label*="Submit"], button[aria-label*="Search"], button[type="submit"]');
-                                    if (btn) btn.click();
+                                    const btn = document.querySelector('button[aria-label*="Submit"], button[aria-label*="Search"], button[aria-label*="Send"], button[type="submit"]');
+                                    if (btn && !btn.disabled) {
+                                        btn.click();
+                                    } else {
+                                        const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                                        box.focus();
+                                        box.dispatchEvent(new KeyboardEvent('keydown', enterInit));
+                                        box.dispatchEvent(new KeyboardEvent('keypress', enterInit));
+                                        box.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+                                    }
                                 }, 700);
                             }, 600);
                         }
