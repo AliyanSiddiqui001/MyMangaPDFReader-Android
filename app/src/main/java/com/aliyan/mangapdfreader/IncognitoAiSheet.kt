@@ -43,12 +43,46 @@ class IncognitoAiSheet(private val context: Context) {
             .scheme("https")
             .authority("www.google.com")
             .path("/search")
-            .appendQueryParameter("q", "Define \"$clean\"")
             .appendQueryParameter("udm", "50")
             .build()
             .toString()
 
-        openIncognitoDialog(url, null)
+        val queryJson = JSONObject.quote("Define \"$clean\"")
+        val injectedOnce = AtomicBoolean(false)
+
+        openIncognitoDialog(url) { wv ->
+            if (!injectedOnce.compareAndSet(false, true)) return@openIncognitoDialog
+
+            val js = """
+                (function() {
+                    if (window.__aiTextInjected) return;
+                    window.__aiTextInjected = true;
+                    const queryText = $queryJson;
+                    let attempts = 0;
+                    const timer = setInterval(() => {
+                        attempts++;
+                        const box = document.querySelector('textarea, [contenteditable="true"], input[type="text"]');
+                        if (box) {
+                            clearInterval(timer);
+                            box.focus();
+                            if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+                                box.value = queryText;
+                                box.dispatchEvent(new Event('input', { bubbles: true }));
+                            } else {
+                                box.textContent = queryText;
+                                box.dispatchEvent(new Event('input', { bubbles: true }));
+                            }
+                            setTimeout(() => {
+                                const btn = document.querySelector('button[aria-label*="Submit"], button[aria-label*="Search"], button[type="submit"]');
+                                if (btn) btn.click();
+                            }, 350);
+                        }
+                        if (attempts > 25) clearInterval(timer);
+                    }, 250);
+                })();
+            """.trimIndent()
+            wv.evaluateJavascript(js, null)
+        }
     }
 
     fun searchImage(bitmap: Bitmap, prompt: String = "Define this image") {
