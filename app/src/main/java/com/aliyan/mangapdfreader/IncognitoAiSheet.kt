@@ -43,60 +43,11 @@ class IncognitoAiSheet(private val context: Context) {
             .scheme("https")
             .authority("www.google.com")
             .path("/search")
-            .appendQueryParameter("udm", "50")
+            .appendQueryParameter("q", "Define \"$clean\"")
             .build()
             .toString()
 
-        val queryJson = JSONObject.quote("Define \"$clean\"")
-        val injectedOnce = AtomicBoolean(false)
-
-        openIncognitoDialog(url) { wv ->
-            if (!injectedOnce.compareAndSet(false, true)) return@openIncognitoDialog
-
-            val js = """
-                (function() {
-                    if (window.__aiTextInjected) return;
-                    window.__aiTextInjected = true;
-                    const queryText = $queryJson;
-                    let attempts = 0;
-                    const timer = setInterval(() => {
-                        attempts++;
-                        const box = document.querySelector('textarea, [contenteditable="true"], input[type="text"]');
-                        if (box) {
-                            clearInterval(timer);
-                            box.focus();
-                            if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
-                                box.value = queryText;
-                                box.dispatchEvent(new Event('input', { bubbles: true }));
-                            } else {
-                                box.textContent = queryText;
-                                box.dispatchEvent(new Event('input', { bubbles: true }));
-                            }
-                            let submitAttempts = 0;
-                            const submitTimer = setInterval(() => {
-                                submitAttempts++;
-                                const btn = document.querySelector('button[aria-label*="Submit"], button[aria-label*="Search"], button[aria-label*="Send"], button[type="submit"]');
-                                if (btn && !btn.disabled) {
-                                    clearInterval(submitTimer);
-                                    btn.click();
-                                    return;
-                                }
-                                if (submitAttempts > 30) {
-                                    clearInterval(submitTimer);
-                                    const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-                                    box.focus();
-                                    box.dispatchEvent(new KeyboardEvent('keydown', enterInit));
-                                    box.dispatchEvent(new KeyboardEvent('keypress', enterInit));
-                                    box.dispatchEvent(new KeyboardEvent('keyup', enterInit));
-                                }
-                            }, 150);
-                        }
-                        if (attempts > 40) clearInterval(timer);
-                    }, 120);
-                })();
-            """.trimIndent()
-            wv.evaluateJavascript(js, null)
-        }
+        openIncognitoDialog(url, null)
     }
 
     fun searchImage(bitmap: Bitmap, prompt: String = "Define this image") {
