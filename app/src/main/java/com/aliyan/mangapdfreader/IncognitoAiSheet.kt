@@ -137,18 +137,24 @@ class IncognitoAiSheet(private val context: Context) {
                                     box.textContent = promptText;
                                     box.dispatchEvent(new Event('input', { bubbles: true }));
                                 }
-                                setTimeout(() => {
+                                let submitAttempts = 0;
+                                const submitTimer = setInterval(() => {
+                                    submitAttempts++;
                                     const btn = document.querySelector('button[aria-label*="Submit"], button[aria-label*="Search"], button[aria-label*="Send"], button[type="submit"]');
                                     if (btn && !btn.disabled) {
+                                        clearInterval(submitTimer);
                                         btn.click();
-                                    } else {
+                                        return;
+                                    }
+                                    if (submitAttempts > 30) {
+                                        clearInterval(submitTimer);
                                         const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
                                         box.focus();
                                         box.dispatchEvent(new KeyboardEvent('keydown', enterInit));
                                         box.dispatchEvent(new KeyboardEvent('keypress', enterInit));
                                         box.dispatchEvent(new KeyboardEvent('keyup', enterInit));
                                     }
-                                }, 700);
+                                }, 300);
                             }, 600);
                         }
                         if (attempts > 25) clearInterval(timer);
