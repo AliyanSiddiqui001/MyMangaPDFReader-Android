@@ -146,7 +146,7 @@ class IncognitoAiSheet(private val context: Context) {
         }
 
         val title = TextView(context).apply {
-            text = "Google AI Search (Incognito)"
+            text = "Google AI Search"
             setTextColor(Color.parseColor("#EEEEEE"))
             textSize = if (isLandscape) 13f else 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -211,7 +211,7 @@ class IncognitoAiSheet(private val context: Context) {
 
         d.setOnDismissListener {
             if (dialog === d) dialog = null
-            wipeSessionData()
+            wipeSessionData(clearSiteData = false)
         }
         dialog = d
         webView = wv
@@ -229,10 +229,10 @@ class IncognitoAiSheet(private val context: Context) {
             try {
                 currentDialog.dismiss()
             } catch (_: Exception) {
-                wipeSessionData()
+                wipeSessionData(clearSiteData = false)
             }
         } else {
-            wipeSessionData()
+            wipeSessionData(clearSiteData = false)
         }
     }
 
@@ -246,10 +246,11 @@ class IncognitoAiSheet(private val context: Context) {
                 destroy()
             }
         }
+        wipeSessionData(clearSiteData = true)
         webViewWasUsed = false
     }
 
-    private fun wipeSessionData() {
+    private fun wipeSessionData(clearSiteData: Boolean = true) {
         val currentWebView = webView
         webView = null
         try {
@@ -261,6 +262,7 @@ class IncognitoAiSheet(private val context: Context) {
         } catch (error: Exception) {
             ReaderDiagnostics.exception("AI WebView cleanup", error)
         }
+        if (!clearSiteData) return
         try {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
