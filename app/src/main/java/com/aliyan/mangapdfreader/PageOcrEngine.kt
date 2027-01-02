@@ -10,11 +10,10 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 /**
- * On-demand, on-device OCR helper backed by Google ML Kit Text Recognition v2.
+ * On-demand, on-device English OCR helper backed by Google ML Kit Text Recognition v2.
  * Runs synchronously on a caller-provided background thread and returns normalized
  * [0, 1] [WordBox] coordinates matching [PdfPageEngine.getNormalizedWords].
  */
@@ -24,58 +23,36 @@ class PageOcrEngine {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    private val japaneseRecognizer by lazy {
-        TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-    }
-
     /**
-     * Recognizes visible text in [bitmap] without modifying or recycling it.
-     * Uses a contrast-enhanced pass if the initial Latin v2 pass looks empty or sparse,
-     * and falls back to Japanese v2 when no Latin text is found.
+     * Recognizes visible English text in [bitmap] without modifying or recycling it.
+     * Runs a high-resolution original pass and a grayscale contrast-enhanced pass,
+     * keeping whichever result captures more readable alphanumeric text.
      */
     fun recognizeBitmap(bitmap: Bitmap): List<WordBox> {
         val width = bitmap.width.toFloat().coerceAtLeast(1f)
         val height = bitmap.height.toFloat().coerceAtLeast(1f)
 
-        val latinWords = runLatinPass(bitmap, width, height)
-        if (latinWords.isNotEmpty()) {
-            // Try a mild contrast/grayscale pass on a temporary copy only if text is very sparse,
-            // keeping whichever pass detected more words.
-            if (latinWords.size < 12) {
-                val enhanced = createEnhancedCopy(bitmap)
-                if (enhanced != null) {
-                    try {
-                        val enhancedWords = runLatinPass(enhanced, width, height)
-                        if (enhancedWords.size > latinWords.size) {
-                            return enhancedWords
-                        }
-                    } finally {
-                        if (!enhanced.isRecycled) enhanced.recycle()
-                    }
-                }
-            }
-            return latinWords
-        }
+        val primaryWords = runLatinPass(bitmap, width, height)
+        val primaryScore = readabilityScore(primaryWords)
 
-        val enhanced = createEnhancedCopy(bitmap)
-        if (enhanced != null) {
-            try {
-                val enhancedWords = runLatinPass(enhanced, width, height)
-                if (enhancedWords.isNotEmpty()) {
-                    return enhancedWords
-                }
-            } finally {
-                if (!enhanced.isRecycled) enhanced.recycle()
+        val enhanced = createEnhancedCopy(bitmap) ?: return primaryWords
+        return try {
+            val enhancedWords = runLatinPass(enhanced, width, height)
+            val enhancedScore = readabilityScore(enhancedWords)
+            if (enhancedScore > primaryScore) enhancedWords else primaryWords
+        } finally {
+            if (!enhanced.isRecycled) enhanced.recycle()
+        }
+    }
+
+    private fun readabilityScore(words: List<WordBox>): Int {
+        var score = 0
+        for (wb in words) {
+            for (ch in wb.text) {
+                if (ch.isLetterOrDigit()) score++
             }
         }
-
-        val jpResult = try {
-            Tasks.await(japaneseRecognizer.process(InputImage.fromBitmap(bitmap, 0)))
-        } catch (t: Throwable) {
-            ReaderDiagnostics.exception("OCR Japanese recognition failed", t)
-            null
-        }
-        return jpResult?.let { extractWordBoxes(it, width, height) }.orEmpty()
+        return score
     }
 
     private fun runLatinPass(bitmap: Bitmap, width: Float, height: Float): List<WordBox> {
@@ -164,6 +141,5 @@ class PageOcrEngine {
 
     fun close() {
         try { latinRecognizer.close() } catch (_: Throwable) {}
-        try { japaneseRecognizer.close() } catch (_: Throwable) {}
     }
 }
