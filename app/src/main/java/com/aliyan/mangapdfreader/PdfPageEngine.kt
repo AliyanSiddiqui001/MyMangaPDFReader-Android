@@ -97,6 +97,7 @@ class PdfPageEngine(private val context: Context) {
     private var fis: FileInputStream? = null
     private var doc: Document? = null
     private val wordCache = mutableMapOf<Int, List<WordBox>>()
+    private val ocrWordCache = mutableMapOf<Int, List<WordBox>>()
     private val aspectCache = mutableMapOf<Int, Float>()
 
     private var cachedMasterPage = -1
@@ -2172,6 +2173,62 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
+    fun getCachedOcrWords(pageIndex: Int): List<WordBox>? {
+        synchronized(this) {
+            return ocrWordCache[pageIndex]
+        }
+    }
+
+    fun putOcrWords(pageIndex: Int, words: List<WordBox>) {
+        synchronized(this) {
+            ocrWordCache[pageIndex] = words
+        }
+    }
+
+    /**
+     * Renders a dedicated temporary bitmap for on-demand OCR without modifying,
+     * recycling, or interfering with cached display bitmaps or tile sources.
+     */
+    fun renderPageForOcr(pageIndex: Int, targetWidthPx: Int = 1600): Bitmap? {
+        synchronized(this) {
+            val d = doc ?: return null
+            if (pageIndex !in 0 until pageCount) return null
+            var page: com.artifex.mupdf.fitz.Page? = null
+            var device: AndroidDrawDevice? = null
+            var bmp: Bitmap? = null
+            return try {
+                page = d.loadPage(pageIndex)
+                val bounds = page.bounds
+                val pageW = (bounds.x1 - bounds.x0).coerceAtLeast(1f)
+                val pageH = (bounds.y1 - bounds.y0).coerceAtLeast(1f)
+                val maxSideScale = 2400f / maxOf(pageW, pageH)
+                val targetScale = (targetWidthPx.toFloat() / pageW).coerceAtMost(maxSideScale)
+                    .coerceAtLeast(0.25f)
+                val outW = ceil(pageW * targetScale).toInt().coerceAtLeast(1)
+                val outH = ceil(pageH * targetScale).toInt().coerceAtLeast(1)
+
+                bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                val matrix = Matrix(
+                    targetScale, 0f, 0f, targetScale,
+                    -bounds.x0 * targetScale, -bounds.y0 * targetScale
+                )
+                device = AndroidDrawDevice(bmp, 0, 0, 0, 0, outW, outH)
+                page.run(device, matrix, null)
+                device.close()
+                device = null
+                bmp
+            } catch (t: Throwable) {
+                ReaderDiagnostics.exception("Render page for OCR page=$pageIndex", t)
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                null
+            } finally {
+                try { device?.destroy() } catch (_: Throwable) {}
+                try { page?.destroy() } catch (_: Throwable) {}
+            }
+        }
+    }
+
     fun close() {
         synchronized(this) {
             closeInternal()
@@ -2180,6 +2237,7 @@ class PdfPageEngine(private val context: Context) {
 
     private fun closeInternal() {
         wordCache.clear()
+        ocrWordCache.clear()
         aspectCache.clear()
         embeddedJpegSource?.close()
         embeddedJpegSource = null

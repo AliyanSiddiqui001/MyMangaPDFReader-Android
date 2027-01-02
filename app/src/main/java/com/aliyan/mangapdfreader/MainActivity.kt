@@ -33,6 +33,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     private lateinit var engine: PdfPageEngine
+    private lateinit var ocrEngine: PageOcrEngine
     private lateinit var canvasView: ReaderCanvasView
     private lateinit var aiSheet: IncognitoAiSheet
     private lateinit var snipOverlay: SnipOverlayView
@@ -41,12 +42,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var proseThemeRow: LinearLayout
     private lateinit var wordActionPill: LinearLayout
+    private lateinit var ocrLoadingPill: LinearLayout
     private lateinit var btnEdgeLeft: ImageButton
     private lateinit var btnEdgeRight: ImageButton
 
     private lateinit var btnModeMangaRtl: Button
     private lateinit var btnModeComicLtr: Button
     private lateinit var btnModeProse: Button
+    private lateinit var btnTextSelect: Button
     private lateinit var btnThemeOriginal: Button
     private lateinit var btnThemeSepia: Button
     private lateinit var btnThemeBlack: Button
@@ -56,6 +59,7 @@ class MainActivity : AppCompatActivity() {
 
     private var hudVisible = true
     private var isOpeningPdf = false
+    private var isRunningOcr = false
     @Volatile
     private var activityDestroyed = false
     private val documentLifecycleLock = Any()
@@ -63,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private var selectionActionAnchor: RectF? = null
     private var lastSelectionActionBounds: RectF? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ocrExecutor = Executors.newSingleThreadExecutor()
     private val hudHandler = Handler(Looper.getMainLooper())
     private val autoHideHudRunnable = Runnable { setHudVisibility(false) }
 
@@ -104,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         engine = PdfPageEngine(this)
+        ocrEngine = PageOcrEngine()
         aiSheet = IncognitoAiSheet(this)
 
         canvasView = findViewById(R.id.readerCanvas)
@@ -112,12 +118,14 @@ class MainActivity : AppCompatActivity() {
         bottomBar = findViewById(R.id.bottomBar)
         proseThemeRow = findViewById(R.id.proseThemeRow)
         wordActionPill = findViewById(R.id.wordActionPill)
+        ocrLoadingPill = findViewById(R.id.ocrLoadingPill)
         btnEdgeLeft = findViewById(R.id.btnEdgeLeft)
         btnEdgeRight = findViewById(R.id.btnEdgeRight)
 
         btnModeMangaRtl = findViewById(R.id.btnModeMangaRtl)
         btnModeComicLtr = findViewById(R.id.btnModeComicLtr)
         btnModeProse = findViewById(R.id.btnModeProse)
+        btnTextSelect = findViewById(R.id.btnTextSelect)
         btnThemeOriginal = findViewById(R.id.btnThemeOriginal)
         btnThemeSepia = findViewById(R.id.btnThemeSepia)
         btnThemeBlack = findViewById(R.id.btnThemeBlack)
@@ -168,6 +176,10 @@ class MainActivity : AppCompatActivity() {
             startScreenSnip()
         }
 
+        btnTextSelect.setOnClickListener {
+            toggleTextSelectionOcr()
+        }
+
         etPageNumber.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
                 val num = etPageNumber.text.toString().trim().toIntOrNull()
@@ -201,6 +213,8 @@ class MainActivity : AppCompatActivity() {
                 etPageNumber.setText(current.toString())
             }
             tvTotalPages.text = "/ $total"
+            canvasView.clearOcrOverlay()
+            updateTextSelectButtonState(false)
         }
 
         canvasView.onWordSelected = { word ->
@@ -354,12 +368,115 @@ class MainActivity : AppCompatActivity() {
         imm.hideSoftInputFromWindow(etPageNumber.windowToken, 0)
     }
 
+    private fun toggleTextSelectionOcr() {
+        if (engine.pageCount == 0 || isOpeningPdf) return
+        if (canvasView.isOcrOverlayActiveOnCurrentPage()) {
+            canvasView.clearOcrOverlay()
+            canvasView.clearSelection()
+            updateTextSelectButtonState(false)
+            scheduleHudAutoHide()
+            return
+        }
+        if (isRunningOcr) return
+
+        val targetPage = canvasView.currentPage
+        val cached = engine.getCachedOcrWords(targetPage)
+        if (cached != null) {
+            if (cached.isEmpty()) {
+                Toast.makeText(this, "No text detected on this page", Toast.LENGTH_SHORT).show()
+                updateTextSelectButtonState(false)
+            } else {
+                canvasView.setOcrOverlay(targetPage, cached)
+                updateTextSelectButtonState(true)
+                Toast.makeText(this, "Long-press any highlighted word to select", Toast.LENGTH_SHORT).show()
+            }
+            scheduleHudAutoHide()
+            return
+        }
+
+        isRunningOcr = true
+        ocrLoadingPill.visibility = View.VISIBLE
+        btnTextSelect.isEnabled = false
+        ReaderDiagnostics.record("On-demand OCR started page=$targetPage")
+
+        ocrExecutor.execute {
+            var tempBmp: Bitmap? = null
+            var resultWords: List<WordBox> = emptyList()
+            var usedNative = false
+            try {
+                val nativeWords = synchronized(documentLifecycleLock) {
+                    if (activityDestroyed) emptyList() else engine.getNormalizedWords(targetPage)
+                }
+                if (nativeWords.isNotEmpty()) {
+                    usedNative = true
+                    resultWords = nativeWords
+                } else {
+                    tempBmp = synchronized(documentLifecycleLock) {
+                        if (activityDestroyed) null else engine.renderPageForOcr(targetPage)
+                    }
+                    val bmp = tempBmp
+                    if (bmp != null && !activityDestroyed) {
+                        resultWords = ocrEngine.recognizeBitmap(bmp)
+                        synchronized(documentLifecycleLock) {
+                            if (!activityDestroyed) {
+                                engine.putOcrWords(targetPage, resultWords)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                ReaderDiagnostics.exception("On-demand OCR failed page=$targetPage", t)
+            } finally {
+                if (tempBmp != null && !tempBmp.isRecycled) {
+                    tempBmp.recycle()
+                }
+            }
+
+            runOnUiThread {
+                isRunningOcr = false
+                if (activityDestroyed || isFinishing || isDestroyed) return@runOnUiThread
+                ocrLoadingPill.visibility = View.GONE
+                btnTextSelect.isEnabled = true
+                if (canvasView.currentPage != targetPage) {
+                    updateTextSelectButtonState(false)
+                    return@runOnUiThread
+                }
+                if (resultWords.isEmpty()) {
+                    ReaderDiagnostics.record("On-demand OCR found no text page=$targetPage")
+                    updateTextSelectButtonState(false)
+                    Toast.makeText(this, "No text detected on this page", Toast.LENGTH_SHORT).show()
+                } else {
+                    ReaderDiagnostics.record(
+                        "On-demand OCR ready page=$targetPage words=${resultWords.size} native=$usedNative"
+                    )
+                    canvasView.setOcrOverlay(targetPage, resultWords)
+                    updateTextSelectButtonState(true)
+                    val msg = if (usedNative) {
+                        "Native text highlighted — long-press to select"
+                    } else {
+                        "Text ready — long-press any highlighted word to select"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+                scheduleHudAutoHide()
+            }
+        }
+    }
+
+    private fun updateTextSelectButtonState(active: Boolean) {
+        val color = if (active) Color.parseColor("#0078D4") else Color.parseColor("#333337")
+        btnTextSelect.backgroundTintList = ColorStateList.valueOf(color)
+        btnTextSelect.setTextColor(if (active) Color.WHITE else Color.parseColor("#F0F0F0"))
+    }
+
     override fun onDestroy() {
         synchronized(documentLifecycleLock) {
             activityDestroyed = true
         }
         hudHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
+        ocrExecutor.shutdownNow()
+        ocrEngine.close()
         aiSheet.dispose()
         engine.close()
         super.onDestroy()

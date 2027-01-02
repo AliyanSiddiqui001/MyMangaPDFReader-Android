@@ -128,11 +128,25 @@
                     android:id="@+id/btnAiSnip"
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"
+                    android:layout_marginEnd="4dp"
                     android:backgroundTint="#333337"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:paddingHorizontal="10dp"
                     android:text="✂ AI Snip"
+                    android:textAllCaps="false"
+                    android:textColor="#F0F0F0"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnTextSelect"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:backgroundTint="#333337"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Text Select"
                     android:textAllCaps="false"
                     android:textColor="#F0F0F0"
                     android:textSize="12sp" />
@@ -275,6 +289,33 @@
             android:text="Define (AI)"
             android:textAllCaps="false"
             android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/ocrLoadingPill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="56dp"
+        android:background="#E6252526"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="6dp"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_marginEnd="8dp"
+            android:indeterminate="true" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Recognizing text..."
+            android:textColor="#F0F0F0"
             android:textSize="12sp" />
     </LinearLayout>
 

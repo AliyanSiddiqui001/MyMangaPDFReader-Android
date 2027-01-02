@@ -72,6 +72,10 @@ class ReaderCanvasView @JvmOverloads constructor(
     private var selectedWordText: String? = null
     private var draggingHandle: Int = 0 // 0=none, 1=start handle, 2=end handle
 
+    // On-demand OCR overlay state (only for the explicitly activated page)
+    private var ocrPageIndex: Int = -1
+    private var ocrOverlayWords: List<WordBox> = emptyList()
+
     private val crispPassRunnable = Runnable {
         crispZoomScale = scaleFactor
         crispPanX = panX
@@ -94,6 +98,15 @@ class ReaderCanvasView @JvmOverloads constructor(
     private val crispPaint = Paint().apply { isFilterBitmap = false }
     private val previewPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val slotPaint = Paint().apply { color = Color.parseColor("#1C1C1E") }
+    private val ocrBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(32, 0, 120, 215)
+        style = Paint.Style.FILL
+    }
+    private val ocrBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(110, 0, 150, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
     private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(85, 0, 120, 215)
     }
@@ -742,7 +755,12 @@ class ReaderCanvasView @JvmOverloads constructor(
 
         val generation = renderGeneration
         executor.execute {
-            val words = eng.getNormalizedWords(targetPage)
+            val nativeWords = eng.getNormalizedWords(targetPage)
+            val words = if (nativeWords.isNotEmpty()) {
+                nativeWords
+            } else {
+                eng.getCachedOcrWords(targetPage).orEmpty()
+            }
             val hitIdx = findNearestWordIndex(words, normX, normY, maxRadius = 0.045f)
             post {
                 if (generation != renderGeneration || engine !== eng || !isAttachedToWindow) return@post
@@ -853,6 +871,23 @@ class ReaderCanvasView @JvmOverloads constructor(
         onWordSelected?.invoke(null)
         invalidate()
     }
+
+    fun setOcrOverlay(pageIndex: Int, words: List<WordBox>) {
+        ocrPageIndex = pageIndex
+        ocrOverlayWords = words
+        invalidate()
+    }
+
+    fun clearOcrOverlay() {
+        if (ocrPageIndex >= 0 || ocrOverlayWords.isNotEmpty()) {
+            ocrPageIndex = -1
+            ocrOverlayWords = emptyList()
+            invalidate()
+        }
+    }
+
+    fun isOcrOverlayActiveOnCurrentPage(): Boolean =
+        ocrPageIndex == currentPage && ocrOverlayWords.isNotEmpty()
 
     private fun clearCache() {
         removeCallbacks(crispPassRunnable)
